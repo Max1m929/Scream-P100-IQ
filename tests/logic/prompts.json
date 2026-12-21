@@ -1,0 +1,34 @@
+[
+  {
+    "id": "order0",
+    "prompt": "A bis H werden je einmal auf acht aufeinanderfolgende Plätze verteilt. A vor C, H vor B, E und C mit genau einem Platz dazwischen, G vor F, B genau zwei Plätze nach D, A und H nicht benachbart, F genau drei Plätze nach A, E vor D, G vor C. Wie viele Reihenfolgen sind möglich? Gib anzahl, erste und letzte (lexikografisch als Zeichenketten) an. Antworte nur mit einem JSON-Objekt ohne Markdown."
+  },
+  {
+    "id": "order1",
+    "prompt": "A bis H werden je einmal auf acht aufeinanderfolgende Plätze verteilt. A vor C, H vor B, E und C mit genau einem Platz dazwischen, G vor F, B genau zwei Plätze nach D, A und H nicht benachbart, F genau drei Plätze nach A, E vor D, G vor C. Außerdem C vor H. Wie viele Reihenfolgen sind möglich? Gib anzahl, erste und letzte (lexikografisch als Zeichenketten) an. Antworte nur mit einem JSON-Objekt ohne Markdown."
+  },
+  {
+    "id": "switch3",
+    "prompt": "Genau 3 der Schalter A bis H sind an. Wenn A an ist, ist genau einer von B und C an. D ist genau dann an, wenn E an und F aus ist. Genau einer von G und H ist an. Genau zwei von B,C,E sind an. G an erfordert A an. C und H dürfen nicht beide an sein. F an erfordert B an. Gib anzahl der Lösungen, immer_an und immer_aus als alphabetische Zeichenketten an. Bei Widerspruch beide Zeichenketten leer. Antworte nur mit einem JSON-Objekt ohne Markdown."
+  },
+  {
+    "id": "switch4",
+    "prompt": "Genau 4 der Schalter A bis H sind an. Wenn A an ist, ist genau einer von B und C an. D ist genau dann an, wenn E an und F aus ist. Genau einer von G und H ist an. Genau zwei von B,C,E sind an. G an erfordert A an. C und H dürfen nicht beide an sein. F an erfordert B an. Gib anzahl der Lösungen, immer_an und immer_aus als alphabetische Zeichenketten an. Bei Widerspruch beide Zeichenketten leer. Antworte nur mit einem JSON-Objekt ohne Markdown."
+  },
+  {
+    "id": "switch5",
+    "prompt": "Genau 5 der Schalter A bis H sind an. Wenn A an ist, ist genau einer von B und C an. D ist genau dann an, wenn E an und F aus ist. Genau einer von G und H ist an. Genau zwei von B,C,E sind an. G an erfordert A an. C und H dürfen nicht beide an sein. F an erfordert B an. Gib anzahl der Lösungen, immer_an und immer_aus als alphabetische Zeichenketten an. Bei Widerspruch beide Zeichenketten leer. Antworte nur mit einem JSON-Objekt ohne Markdown."
+  },
+  {
+    "id": "budget16",
+    "prompt": "Wähle jedes Modul A bis I höchstens einmal. Kosten in dieser Reihenfolge [5, 4, 6, 3, 7, 4, 5, 2, 6], Nutzen [10, 8, 15, 7, 19, 9, 13, 4, 16]. Budget 16. C benötigt A, E benötigt B und D, I benötigt F. G und H schließen sich aus, ebenso D und F. Mindestens eines aus A und B muss dabei sein. Maximiere Gesamtnutzen, dann minimiere Kosten, dann wähle die lexikografisch erste alphabetische Modulfolge. Gib module als Zeichenkette, kosten und nutzen an. Antworte nur mit einem JSON-Objekt ohne Markdown."
+  },
+  {
+    "id": "budget19",
+    "prompt": "Wähle jedes Modul A bis I höchstens einmal. Kosten in dieser Reihenfolge [5, 4, 6, 3, 7, 4, 5, 2, 6], Nutzen [10, 8, 15, 7, 19, 9, 13, 4, 16]. Budget 19. C benötigt A, E benötigt B und D, I benötigt F. G und H schließen sich aus, ebenso D und F. Mindestens eines aus A und B muss dabei sein. Maximiere Gesamtnutzen, dann minimiere Kosten, dann wähle die lexikografisch erste alphabetische Modulfolge. Gib module als Zeichenkette, kosten und nutzen an. Antworte nur mit einem JSON-Objekt ohne Markdown."
+  },
+  {
+    "id": "budget21",
+    "prompt": "Wähle jedes Modul A bis I höchstens einmal. Kosten in dieser Reihenfolge [5, 4, 6, 3, 7, 4, 5, 2, 6], Nutzen [10, 8, 15, 7, 19, 9, 13, 4, 16]. Budget 21. C benötigt A, E benötigt B und D, I benötigt F. G und H schließen sich aus, ebenso D und F. Mindestens eines aus A und B muss dabei sein. Maximiere Gesamtnutzen, dann minimiere Kosten, dann wähle die lexikografisch erste alphabetische Modulfolge. Gib module als Zeichenkette, kosten und nutzen an. Antworte nur mit einem JSON-Objekt ohne Markdown."
+  }
+]

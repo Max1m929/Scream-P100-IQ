@@ -1,0 +1,9 @@
+# Attribution and scope
+
+Unofficial modifications; no upstream endorsement. See LICENSE for the upstream MIT notice (Niko1221, Strata contributors and Megla123). The parent project's [NOTICE.md](https://github.com/Megla123/Scream-P100/blob/db6cbea6a3170e1ffe17f9571a7781ed0fc19594/NOTICE.md) describes the independent m5n engine and q4e components.
+
+- Source base: Megla123/Scream-P100 `db6cbea6a3170e1ffe17f9571a7781ed0fc19594`, engine-m5n only. Retained tokenizer, vision encoder, reference dumper and core engine code. Adapted server admission based on upstream #74, added local bearer authentication and excluded the power helper.
+- Local changes: IQ1_S and IQ2-family resident expert kernels, tiled prefill, packed Q5_K shared projections and output, CPU dense staging, host exchange selection. Fast snapshot `8197ca4`; Long snapshot `89311cf` with packed GDP keys and adaptations of upstream `1a8e78521edda059ccae2ef91147157e596bb6a2` and `2509e4fed66b2a96edf1cabaf7f908bbd37152ba`. Local snapshot IDs are not public upstream references.
+- IQ codebooks derived from ggml-common.h in ggml-org/llama.cpp `b8cf501a3b19f7c474770e1af8dc87d58af4f9de`. See [ggml authors' MIT license](engine-m5n/src/third_party/llama-LICENSE). llama.cpp libraries are built separately.
+- Engineering references include Project Maya, Kmic-68 and Strata. The experimental draft engines are outside this source package.
+- Mistral AI's weights and the Unsloth and ggml-org GGUF files are separate and subject to their own terms. See the [original model card](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview).

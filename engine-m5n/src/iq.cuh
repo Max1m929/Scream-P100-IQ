@@ -1,0 +1,166 @@
+// Packed half-experts; GGML codebooks generated from pinned llama.cpp (MIT).
+#include "iq_tables.inc"
+struct IQWeights { uint8_t* data; int type, bytes; };
+struct IQGroup {
+    uint64_t g; unsigned signs; float delta,d;
+    __device__ __forceinline__ float dot(const float* x)const{
+        const float4 a=__ldg(reinterpret_cast<const float4*>(x));
+        const float4 b=__ldg(reinterpret_cast<const float4*>(x)+1);
+        const float xx[]={a.x,a.y,a.z,a.w,b.x,b.y,b.z,b.w};
+    float s=0;
+#pragma unroll
+    for(int k=0;k<8;k++){
+        float w=float(int8_t(g>>(8*k)))+delta;
+        s=fmaf((signs>>k)&1 ? -w:w,xx[k],s);
+    }
+    return d*s;
+    }
+};
+__device__ __forceinline__ IQGroup iq_unpack(const uint8_t* b,int t,int l){
+    int i=l>>2, j=l&3;
+    float d=__half2float(*reinterpret_cast<const __half*>(b));
+    uint64_t g; unsigned signs=0;float delta=0;
+    if(t==19){
+        int h=reinterpret_cast<const uint16_t*>(b+34)[i];
+        g=iq1s_grid[b[2+l]|(((h>>(3*j))&7)<<8)];
+        delta=h&32768 ? -0.125f : 0.125f;
+        d*=2*((h>>12)&7)+1;
+    }else if(t==16){
+        const uint8_t* p=b+2+i*8;
+        unsigned v=p[4]|(p[5]<<8)|(p[6]<<16)|(unsigned(p[7])<<24);
+        g=iq2xxs_grid[p[j]];
+        signs=ksigns_iq2xs[(v>>(7*j))&127];
+        d*=(0.5f+(v>>28))*0.25f;
+    }else if(t==17){
+        unsigned v=reinterpret_cast<const uint16_t*>(b+2)[l];
+        g=iq2xs_grid[v&511]; signs=ksigns_iq2xs[v>>9];
+        d*=(0.5f+((b[66+i]>>((j>>1)*4))&15))*0.25f;
+    }else{
+        g=iq2s_grid[b[2+l]|(((b[66+i]>>(2*j))&3)<<8)];
+        signs=b[34+l];
+        d*=(0.5f+((b[74+i]>>((j>>1)*4))&15))*0.25f;
+    }
+    return {g,signs,delta,d};
+}
+template<bool up,int fmt=0>
+__global__ void iq_mat(IQWeights W,const int* ids,const float* x,const float* weights,float* y){
+    constexpr int cols=up?LAT:FEC,rows=up?FEC:LAT;
+    const int type=fmt?fmt:W.type;
+    const int bytes=fmt?(fmt==16?66:fmt==17?74:fmt==19?50:82):W.bytes;
+    int a=blockIdx.y,r=blockIdx.x*8+(threadIdx.x>>5),l=threadIdx.x&31;
+    const auto* base=W.data+((size_t)ids[a]*rows+r)*(cols/256)*bytes;
+    x+=(up?a/TK:a)*cols+8*l;
+    float v=0;
+#pragma unroll 1
+    for(int j=0;j<cols/256;j++)v+=iq_unpack(base+j*bytes,type,l).dot(x+j*256);
+    v=warp_sum(v);
+    if(!l)y[a*rows+r]=up?relu2c(v):v*weights[a];
+}
+
+
+template<bool up>
+static void iq_vector(IQWeights W,int T,const int* ids,const float* x,const float* weights,float* y,cudaStream_t stream){
+    dim3 grid((up?FEC:LAT)/8,T*TK);
+#ifdef IQ_SPECIALIZE
+#define IQ_VEC(t) case t: iq_mat<up,t><<<grid,256,0,stream>>>(W,ids,x,weights,y);break
+    switch(W.type){
+        IQ_VEC(16); IQ_VEC(17); IQ_VEC(19); IQ_VEC(22);
+        default: std::abort();
+    }
+#undef IQ_VEC
+#else
+    iq_mat<up><<<grid,256,0,stream>>>(W,ids,x,weights,y);
+#endif
+}
+
+// Q5_K: one lane per column within a 32-value scale group.
+__device__ __forceinline__ float q5val(const uint8_t* b,int group,int lane){
+    const auto* scales=b+4;
+    int sc=group<4 ? scales[group]&63 : (scales[group+4]&15)|((scales[group-4]>>6)<<4);
+    int mn=group<4 ? scales[group+4]&63 : (scales[group+4]>>4)|((scales[group]>>6)<<4);
+    int q=((b[48+32*(group/2)+lane]>>(4*(group&1)))&15)|(((b[16+lane]>>group)&1)<<4);
+    auto h=reinterpret_cast<const __half*>(b);
+    return __half2float(h[0])*float(sc*q)-__half2float(h[1])*float(mn);
+}
+__global__ void q5mv(const uint8_t* w,int cols,const float* x,float* y,int act){
+    int r=blockIdx.x*8+(threadIdx.x>>5),l=threadIdx.x&31;
+    const auto* p=w+size_t(r)*(cols/256)*176;
+    float sum=0;
+    for(int j=0;j<cols/256;j++){
+#ifdef IQ_Q5_PACKED
+        // Every lane uses the same scale bytes; decode the three words once per block.
+        const auto* b=p+176*j;
+        const uint4 v=__ldg(reinterpret_cast<const uint4*>(b));
+        const float d=__half2float(__ushort_as_half(v.x&65535));
+        const float m=__half2float(__ushort_as_half(v.x>>16));
+        const unsigned hi=b[16+l];
+        const unsigned sl=v.y&0x3f3f3f3f, ml=v.z&0x3f3f3f3f;
+        const unsigned sh=(v.w&0x0f0f0f0f)|((v.y>>2)&0x30303030);
+        const unsigned mh=((v.w>>4)&0x0f0f0f0f)|((v.z>>2)&0x30303030);
+#pragma unroll
+        for(int g=0;g<8;g++){
+            const int shift=(g&3)*8;
+            const int sc=((g<4?sl:sh)>>shift)&63;
+            const int mn=((g<4?ml:mh)>>shift)&63;
+            const int q=((b[48+32*(g/2)+l]>>(4*(g&1)))&15)|(((hi>>g)&1)<<4);
+            sum=fmaf(d*float(sc*q)-m*float(mn),x[256*j+32*g+l],sum);
+        }
+#else
+#pragma unroll
+        for(int g=0;g<8;g++)sum=fmaf(q5val(p+176*j,g,l),x[256*j+32*g+l],sum);
+#endif
+    }
+    sum=warp_sum(sum);
+    if(!l)y[r]=act?relu2c(sum):sum;
+}
+__global__ void q5expand(const uint8_t* w,float* out){
+    int j=threadIdx.x;
+    out[blockIdx.x*256+j]=q5val(w+blockIdx.x*176,j/32,j%32);
+}
+
+// Keep host packing and device unrolling in sync. d_tdn has room for width >=4.
+#ifndef IQ_GROUP_WIDTH
+#define IQ_GROUP_WIDTH 4
+#endif
+constexpr int iq_width=IQ_GROUP_WIDTH;
+static_assert(iq_width==4 || iq_width==8 || iq_width==16);
+template<bool up,int type>
+__global__ void iq_group(IQWeights W,const PfTile* tiles,const int* order,
+                         const float* x,const float* weights,float* y){
+    constexpr int cols=up?LAT:FEC,rows=up?FEC:LAT;
+    constexpr int bytes=type==16?66:type==17?74:type==19?50:82;
+    PfTile tile=tiles[blockIdx.y];
+    int r=blockIdx.x*8+(threadIdx.x>>5),l=threadIdx.x&31;
+    const auto* base=W.data+((size_t)tile.u*rows+r)*(cols/256)*bytes;
+    int a[iq_width];float v[iq_width]={};
+#pragma unroll
+    for(int k=0;k<iq_width;k++)a[k]=k<tile.n?order[tile.o0+k]:0;
+#pragma unroll 1
+    for(int j=0;j<cols/256;j++){
+        auto g=iq_unpack(base+j*bytes,type,l);
+#pragma unroll
+        for(int k=0;k<iq_width;k++)if(k<tile.n)
+            v[k]+=g.dot(x+(up?a[k]/TK:a[k])*cols+8*l+j*256);
+    }
+#pragma unroll
+    for(int k=0;k<iq_width;k++)if(k<tile.n){
+        float z=warp_sum(v[k]);
+        if(!l)y[a[k]*rows+r]=up?relu2c(z):z*weights[a[k]];
+    }
+}
+#include "iq_block.cuh"
+template<bool up>
+static void iq_dispatch(IQWeights w,int n,const PfTile* tiles,const int* order,
+                        const float* x,const float* weights,float* y,cudaStream_t st){
+    dim3 grid((up?FEC:LAT)/8,n);
+#ifdef IQ_BLOCK_GEMM
+#define IQ_CASE(t) case t: iq_block_gemm<up,t><<<grid,256,0,st>>>(w,tiles,order,x,weights,y);break
+#else
+#define IQ_CASE(t) case t: iq_group<up,t><<<grid,256,0,st>>>(w,tiles,order,x,weights,y);break
+#endif
+    switch(w.type){
+        IQ_CASE(16); IQ_CASE(17); IQ_CASE(19); IQ_CASE(22);
+        default: std::abort();
+    }
+#undef IQ_CASE
+}

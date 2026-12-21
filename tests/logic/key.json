@@ -1,0 +1,42 @@
+{
+  "order0": {
+    "anzahl": 5,
+    "erste": "AGCFEDHB",
+    "letzte": "HGEACDFB"
+  },
+  "order1": {
+    "anzahl": 2,
+    "erste": "AGCFEDHB",
+    "letzte": "AGEFCDHB"
+  },
+  "switch3": {
+    "anzahl": 0,
+    "immer_an": "",
+    "immer_aus": ""
+  },
+  "switch4": {
+    "anzahl": 2,
+    "immer_an": "BEH",
+    "immer_aus": "ACG"
+  },
+  "switch5": {
+    "anzahl": 5,
+    "immer_an": "AE",
+    "immer_aus": ""
+  },
+  "budget16": {
+    "module": "ACG",
+    "kosten": 16,
+    "nutzen": 38
+  },
+  "budget19": {
+    "module": "BDEG",
+    "kosten": 19,
+    "nutzen": 47
+  },
+  "budget21": {
+    "module": "ACFI",
+    "kosten": 21,
+    "nutzen": 50
+  }
+}
