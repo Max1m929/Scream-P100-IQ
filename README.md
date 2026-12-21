@@ -2,6 +2,8 @@
 
 An unofficial, experimental derivative of [Megla123/Scream-P100](https://github.com/Megla123/Scream-P100) for **two Tesla P100 PCIe 16 GB** cards. Runs one specific 24.92 GiB Unsloth Mistral 5 Nano GGUF with all 14,336 routed experts split across both GPUs. No model files or binaries included. See [NOTICE](NOTICE.md).
 
+**Credits:** Thanks to [Megla123](https://github.com/Megla123) and the Scream-P100 contributors for the native m5n engine and their work on Pascal. This independent IQ adaptation was developed with extensive AI assistance from GPT-6.3 Astra and tested on physical dual-P100 hardware. It is an experimental community project, with no guaranteed support or performance on other machines.
+
 **RC1 — tested on Linux, two Tesla P100 PCIe 16 GB, 32 GiB host RAM.** Both profiles were rebuilt from the source ZIP in a fresh directory and Python environment on the development T5820. Both passed local GPU inference, prefix reuse, image recognition and a tool-call check. This is a same-machine smoke test, not yet an independent replication.
 
 | Profile | Context configured | Fresh prompt | Prefill | Cached follow-up |
