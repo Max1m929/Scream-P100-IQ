@@ -1,29 +1,63 @@
 # Scream-P100-IQ
 
-**Built on [Scream-P100](https://github.com/Megla123/Scream-P100) by [Megla123](https://github.com/Megla123) and contributors.**
+![Scream-P100-IQ — Mistral 5 Nano on two Tesla P100 16 GB cards. 95B parameters, 128K context, 32 GB system RAM.](assets/banner.png)
 
-**Update · 22 December 2026 · [v0.1.0-rc.2](https://github.com/Max1m929/Scream-P100-IQ/releases/tag/v0.1.0-rc.2) — faster Long (128K) decoding**
+[![Release: RC2](https://img.shields.io/badge/pre--release-RC2-2463a0)](https://github.com/Max1m929/Scream-P100-IQ/releases/tag/v0.1.0-rc.2)
+[![CUDA 12.9](https://img.shields.io/badge/CUDA-12.9-49761c)](#build)
+[![Pascal sm_60](https://img.shields.io/badge/Pascal-sm__60-46586a)](#tested-hardware)
+[![License: MIT](https://img.shields.io/badge/license-MIT-6c47a8)](LICENSE)
 
-Long now reuses Q4_K scales, verifies Q5_K rows in pairs and checks up to three prompt-lookup guesses at once. No draft model required. In one 128,331-token development workload, decode rose from **42.27 to 53.09 tok/s**; total task time fell from 409.29 to 404.27 seconds because reading dominated. [Measurements and limitations](BENCHMARKS.md#rc2-long).
+Run **Mistral 5 Nano 95B** locally on two 16 GB Tesla P100s. This independent adaptation of **[Scream-P100](https://github.com/Megla123/Scream-P100) by [Megla123](https://github.com/Megla123) and contributors** keeps all 14,336 routed experts in GPU memory. Tested on a Dell workstation with 32 GB of system RAM.
 
-**Upgrading from RC1:** check out the new tag, rerun the build below and restart the launcher with `python run.py long` and your usual model arguments. Reuse the same verified weights and projector. Allow for additional GPU memory for verification windows. To roll back, check out `v0.1.0-rc.1` and rebuild.
+**[Quick start](#quick-start) · [Download RC2](https://github.com/Max1m929/Scream-P100-IQ/releases/tag/v0.1.0-rc.2) · [Benchmarks](BENCHMARKS.md#rc2-long) · [Original engine](https://github.com/Megla123/Scream-P100)**
 
-An unofficial, experimental derivative of [Megla123/Scream-P100](https://github.com/Megla123/Scream-P100) for **two Tesla P100 PCIe 16 GB** cards. Runs one specific 24.92 GiB Unsloth Mistral 5 Nano GGUF with all 14,336 routed experts split across both GPUs. No model files or binaries included. See [NOTICE](NOTICE.md).
+| Decode | Prefill | Fresh input | System RAM |
+|:---:|:---:|:---:|:---:|
+| **53.09 tok/s** | **330.21 tok/s** | **128,331 tokens** | **32 GB** |
 
-**Credits:** Thanks to [Megla123](https://github.com/Megla123) and the Scream-P100 contributors for the native m5n engine and their work on Pascal. This independent IQ adaptation was developed with extensive AI assistance from GPT-6.3 Astra and tested on physical dual-P100 hardware. It is an experimental community project, with no guaranteed support or performance on other machines.
+One Long development run on two P100s at 125 W each. Decode covers the first 355 output tokens. Rates vary with workload and prompt reuse.
 
-### Previous release: RC1
+## What's new in RC2
 
-**RC1 — tested on Linux, two Tesla P100 PCIe 16 GB, 32 GiB host RAM.** Both profiles were rebuilt from the source ZIP in a fresh directory and Python environment on the development T5820. Both passed local GPU inference, prefix reuse, image recognition and a tool-call check. This is a same-machine smoke test, not yet an independent replication.
+Long now reuses Q4_K scaling information and verifies Q5_K rows in pairs. When text repeats, the engine proposes up to three tokens from the conversation and checks them together. No extra draft weights are needed.
 
-| Profile | Context configured | Fresh prompt | Prefill | Cached follow-up |
-|---|---:|---:|---:|---:|
-| Fast | 65,536 | 4,029 tokens | 378.7 tok/s | 0.49 s |
-| Long | 131,072 | 4,029 tokens | 376.3 tok/s | 0.55 s |
+![Previous Long versus RC2: decode 42.27 to 53.09 tokens per second; multi-file task 10.84 to 9.10 seconds; German editing 9.23 to 7.29 seconds.](assets/benchmarks.svg)
 
-Choose **Fast** for 64K or **Long** for 128K. The table measures a short input, not a full context. [Results, longer tests and limitations](BENCHMARKS.md).
+In the 128K comparison, the engine accepted 91 of 132 guesses. That cut generation from 354 to 263 rounds. **Decode throughput rose 25.6%**, while the whole task took **1.2% less time** (409.29 → 404.27 s) because reading the prompt dominated. The two shorter tasks are means of four runs per configuration. [Method, thermal results and limitations](BENCHMARKS.md#rc2-long).
 
-Single user, one active conversation. No MTP, session parking, managed LAN proxy or automatic power adjustment in this edition.
+**Upgrading from RC1?** Check out `v0.1.0-rc.2`, [rebuild](#build) and restart with `python run.py long "$MODEL"`. Reuse the same weights and projector. Verification needs additional VRAM. To roll back, check out `v0.1.0-rc.1` and rebuild.
+
+## Why an IQ adaptation?
+
+The original Nano engine targets a larger MXFP4 model. We wanted to run Nano on a workstation with less host RAM and no reliable direct GPU peer access.
+
+| | [Upstream Nano at our starting revision](https://github.com/Megla123/Scream-P100/tree/db6cbea6a3170e1ffe17f9571a7781ed0fc19594/engine-m5n) | Scream-P100-IQ |
+|---|---|---|
+| Model file | MXFP4, ~55.8 GiB | Unsloth mixed IQ, 24.92 GiB |
+| Routed experts | Staged from host memory | Split across both GPUs, fully resident |
+| Hardware focus | Pascal systems | Dual P100 PCIe 16 GB, 32 GB host RAM tested |
+
+The smaller model uses more aggressive quantization. Matching results between IQ kernels does **not** establish equal model quality to MXFP4 or Q4.
+
+## Tested hardware
+
+| Component | Development system |
+|---|---|
+| Workstation | Dell Precision T5820 · Intel Xeon W-2125 |
+| GPUs | 2 × Tesla P100 PCIe 16 GB · Pascal sm_60 · 125 W each |
+| Memory and storage | 32 GB DDR4-2400 · SATA SSD |
+| Software | Linux x86_64 · CUDA 12.9 · GCC 13 |
+
+## Quick start
+
+Choose **Fast** for a 65,536-token window or **Long** for 131,072 tokens with prompt lookup. Run one profile at a time. The release contains source code; obtain the [weights](#weights) separately.
+
+```bash
+git clone --branch v0.1.0-rc.2 https://github.com/Max1m929/Scream-P100-IQ.git
+cd Scream-P100-IQ
+```
+
+[Build both profiles](#build) → [Get the exact GGUF](#weights) → [Run locally](#run-locally) → [Check the API](#checks).
 
 ## Build
 
@@ -75,3 +109,35 @@ Run `python tests/test_launcher.py` for the CPU-only launcher checks. To smoke-t
 ## What to compare
 
 [Local measurements and limitations](BENCHMARKS.md). For external reports please include GPU model and power limit, CPU, RAM, driver, profile, context, prompt length, actual fresh/cached tokens, output count, task correctness and total seconds. Paired IQ2 vs Q4 results on identical prompts are especially useful. Please omit API keys, private prompts and device identifiers.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    C["Local client"] --> API["OpenAI-compatible API"]
+    API --> E["Native CUDA engine"]
+    V["Optional CPU vision encoder"] --> E
+    W["24.92 GiB mixed IQ weights"] --> E
+    E --> A["P100 0 · 16 GB"]
+    E --> B["P100 1 · 16 GB"]
+    A <--> H["Host exchange"]
+    H <--> B
+```
+
+## Features and limits
+
+- Text generation, tool calls, prefix reuse and optional CPU vision through an authenticated loopback API.
+- Single user and one active conversation. No MTP head, session parking, managed LAN proxy or automatic power adjustment in this release.
+- Only the pinned Nano GGUF is supported. Long-context retrieval checks cover specific tasks, not all reasoning or coding workloads.
+
+## Roadmap
+
+- Replicate the benchmarks on other dual-P100 machines.
+- Evaluate bounded session parking and dynamic KV allocation.
+- Compare quantizations on identical coding and reasoning tasks.
+
+## Credits and license
+
+Thanks to **[Megla123](https://github.com/Megla123) and the [Scream-P100 contributors](https://github.com/Megla123/Scream-P100)** for the native m5n engine and their work on Pascal. [Support Megla123 on Ko-fi](https://ko-fi.com/megla123).
+
+This unofficial community adaptation was developed with extensive AI assistance from GPT-6.3 Astra and DeepSeek V4.1 Flash 1214. Development builds were tested on physical dual-P100 hardware. [MIT license](LICENSE) · [Attribution and source revisions](NOTICE.md). Model weights and the vision projector have separate terms.

@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 356" width="920" height="356" font-family="Arial,sans-serif" fill="#f3f7f8">
+<rect width="920" height="356" rx="18" fill="#0c141c"/>
+<text x="30" y="42" font-size="21" font-weight="bold">Long · Dual P100</text>
+<g font-size="17"><rect x="572" y="27" width="16" height="16" fill="#8ca7bb"/><text x="598" y="41">Previous Long</text><rect x="768" y="27" width="16" height="16" fill="#bcfa65"/><text x="794" y="41">RC2</text></g>
+<text x="30" y="100" font-size="21" font-weight="bold">128K decode</text><text x="30" y="126" font-size="16" fill="#a3b8c5">tok/s · higher is better</text>
+<rect x="264" y="80" width="406" height="21" rx="4" fill="#8ca7bb"/><text x="684" y="97" font-size="19">42.27</text>
+<rect x="264" y="110" width="510" height="21" rx="4" fill="#bcfa65"/><text x="788" y="127" font-size="19">53.09</text>
+<text x="30" y="194" font-size="21" font-weight="bold">Multi-file agent</text><text x="30" y="220" font-size="16" fill="#a3b8c5">seconds · lower is better</text>
+<rect x="264" y="174" width="510" height="21" rx="4" fill="#8ca7bb"/><text x="788" y="191" font-size="19">10.84</text>
+<rect x="264" y="204" width="428" height="21" rx="4" fill="#bcfa65"/><text x="706" y="221" font-size="19">9.10</text>
+<text x="30" y="288" font-size="21" font-weight="bold">German editing</text><text x="30" y="314" font-size="16" fill="#a3b8c5">seconds · lower is better</text>
+<rect x="264" y="268" width="510" height="21" rx="4" fill="#8ca7bb"/><text x="788" y="285" font-size="19">9.23</text>
+<rect x="264" y="298" width="403" height="21" rx="4" fill="#bcfa65"/><text x="681" y="315" font-size="19">7.29</text>
+</svg>
