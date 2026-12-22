@@ -1,5 +1,7 @@
 # Attribution and scope
 
+RC2 Long incorporates list attention and indexer work from Megla123/Scream-P100 (1a8e78521, 2509e4fed), and adapts verification ideas from 4ef0efad9 to IQ formats. Kernel development included assistance from DeepSeek V4.1 Flash 1214.
+
 Unofficial modifications; no upstream endorsement. See LICENSE for the upstream MIT notice (Niko1221, Strata contributors and Megla123). The parent project's [NOTICE.md](https://github.com/Megla123/Scream-P100/blob/db6cbea6a3170e1ffe17f9571a7781ed0fc19594/NOTICE.md) describes the independent m5n engine and q4e components.
 
 - Source base: Megla123/Scream-P100 `db6cbea6a3170e1ffe17f9571a7781ed0fc19594`, engine-m5n only. Retained tokenizer, vision encoder, reference dumper and core engine code. Adapted server admission based on upstream #74, added local bearer authentication and excluded the power helper.

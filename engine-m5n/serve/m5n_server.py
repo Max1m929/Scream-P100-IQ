@@ -330,6 +330,7 @@ LOCK = threading.Lock()
 class Engine:
     def __init__(self):
         cmd = [A.engine, "--serve", "--native", A.model, "--max-context", str(A.ctx)] + (["--vision"] if A.mmproj else [])
+        if os.environ.get("IQ_LONG_K") == "1": cmd += ["--lookup", "3"]
         print("m5n_server: starting " + " ".join(cmd), file=sys.stderr, flush=True)
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, preexec_fn=_pdeath)
         self.q = queue.Queue()

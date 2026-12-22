@@ -931,11 +931,15 @@ struct Engine {
         k_kv_store<<<1, HD, 0, K.st>>>(K.ay + QHC * HD, b.K, b.V, pos);
         k_layernorm<<<1, 128, 0, K.st>>>(K.ay + QHC * HD + 2 * HD, b.ikn_w, b.ikn_b, K.ik, ID, M.eps_ln);
         k_idx_store<<<1, ID, 0, K.st>>>(K.ik, b.Ki, pos);
+        attn_core(K,b,K.xa,K.ay,K.ao,pos);
+        mv2(K,b.awo,K.ao,K.part);
+    }
+    void attn_core(Card& K,const Block& b,const float* xa,const float* ay,float* ao,int pos){
         const uint8_t* fl = nullptr;
         if (pos + 1 > ITOP) {
-            k_layernorm<<<1, 1024, 0, K.st>>>(K.xa, b.iqn_w, b.iqn_b, K.iqx, N, M.eps_ln);
+            k_layernorm<<<1, 1024, 0, K.st>>>(xa, b.iqn_w, b.iqn_b, K.iqx, N, M.eps_ln);
             mv2(K, b.iqb, K.iqx, K.iq);
-            k_mv_f32<<<1, 256, N * 4, K.st>>>(b.iproj, N, IH, K.xa, K.iw);
+            k_mv_f32<<<1, 256, N * 4, K.st>>>(b.iproj, N, IH, xa, K.iw);
             if (didx)
                 k_idx_score_T3<<<dim3((pos + 1 + IK3 - 1) / IK3, 1), IK3, 0, K.st>>>(K.iq, K.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, pos, 0, 1, K.iscore, M.ctx);
             else
@@ -948,19 +952,19 @@ struct Engine {
             const int nbs = (n + seg - 1) / seg;
             k_flag_cnt<<<nbs, 256, 0, K.st>>>(fl, n, seg, K.lcnt);
             k_flag_list<<<nbs, 256, 0, K.st>>>(fl, n, seg, K.lcnt, K.ilist);
-            k_attn_scl<<<ITOP / AKL, 256, 0, K.st>>>(K.ay, b.K, K.ilist, K.sc, 1.f / 16.f, K.pmax);
+            k_attn_scl<<<ITOP / AKL, 256, 0, K.st>>>(ay, b.K, K.ilist, K.sc, 1.f / 16.f, K.pmax);
             if (attnl == 2) {
                 k_attn_el<<<QHC, 256, 0, K.st>>>(K.ilist, K.sc, K.pmax, ITOP / AKL, K.asum);
-                k_attn_vx<<<HD / 32, 256, 0, K.st>>>(b.V, K.ilist, K.sc, K.asum, K.ao);
+                k_attn_vx<<<HD / 32, 256, 0, K.st>>>(b.V, K.ilist, K.sc, K.asum, ao);
             } else
-                k_attn_vl<<<QHC, 256, 0, K.st>>>(b.V, K.ilist, K.sc, K.pmax, ITOP / AKL, K.ao);
+                k_attn_vl<<<QHC, 256, 0, K.st>>>(b.V, K.ilist, K.sc, K.pmax, ITOP / AKL, ao);
         } else if (attn2) {
             const int nk = pos + 1, nb = (nk + AKB - 1) / AKB;
-            k_attn_sc<<<nb, 256, 0, K.st>>>(K.ay, b.K, nk, fl, K.sc, M.ctx, 1.f / 16.f, K.pmax);
-            k_attn_v<<<QHC, 256, 0, K.st>>>(b.V, nk, K.sc, M.ctx, K.pmax, nb, K.ao);
+            k_attn_sc<<<nb, 256, 0, K.st>>>(ay, b.K, nk, fl, K.sc, M.ctx, 1.f / 16.f, K.pmax);
+            k_attn_v<<<QHC, 256, 0, K.st>>>(b.V, nk, K.sc, M.ctx, K.pmax, nb, ao);
         } else
-            k_attn_f<<<QHC, HD, 0, K.st>>>(K.ay, b.K, b.V, pos + 1, fl, K.sc, M.ctx, 1.f / 16.f, K.ao);
-        mv2(K, b.awo, K.ao, K.part);
+            k_attn_f<<<QHC, HD, 0, K.st>>>(ay, b.K, b.V, pos + 1, fl, K.sc, M.ctx, 1.f / 16.f, ao);
+
     }
     // a MoE block's routed experts as the host decides them (the router's picks out of evsel); K.st waits for them (evexp)
     void moe_host_experts(Card& K, const Block& b, int c, int pred_nl) {
@@ -1442,6 +1446,30 @@ struct Engine {
     int mvt_sh_max = env("M5N_MVT_SH") ? atoi(env("M5N_MVT_SH")) : 0;   // 19 Dec: through the read-only cache, unrolled, was faster (101.8 vs 89.6)
     // y[t] (+)= W . x[t] for t < T, the token path's bits (k_mvT); RPW by rows as mv2
     void mvT(Card& K, const Mat16& m, const float* x, int ldx, int T, float* y, int ldy, int act = 0, int acc = 0) {
+        if(m.packed_k){
+            if(act || acc || T<1 || T>4)throw std::runtime_error("invalid K verify window");
+            constexpr int tail=GROWS_C-GQ_C-GKK_C;
+            Mat16 part;part.d=m.d;part.cols=N;part.rows=GQ_C;
+            mvT(K,part,x,ldx,T,y,ldy);
+            part.d+=size_t(GQ_C)*N;part.rows=tail;
+            mvT(K,part,x,ldx,T,y+GQ_C+GKK_C,ldy);
+#define K_VERIFY(n) long_k_verify<n><<<GKK_C/16,256,0,K.st>>>(m.packed_k,x,ldx,y+GQ_C,ldy)
+            if(T==1)K_VERIFY(1);else if(T==2)K_VERIFY(2);else if(T==3)K_VERIFY(3);else K_VERIFY(4);
+#undef K_VERIFY
+            CK(cudaGetLastError());
+            return;
+        }
+        if(m.q5){
+            if(T==1)return mv2(K,m,x,y,act,acc);
+            if(acc || T<2 || T>4 || m.rows%8)throw std::runtime_error("invalid Q5 verify dimensions");
+#define Q5_WINDOW(n) q5verify<n><<<m.rows/8,256,0,K.st>>>(m.q5,m.cols,x,y,act,ldx,ldy)
+            if(T==2)Q5_WINDOW(2);
+            else if(T==3)Q5_WINDOW(3);
+            else Q5_WINDOW(4);
+#undef Q5_WINDOW
+            CK(cudaGetLastError());
+            return;
+        }
         const int rpw = m.rows >= mv_big ? 4 : m.rows >= mv_mid ? 2 : 1;
         const int g = (m.rows + 8 * rpw - 1) / (8 * rpw);
         const bool sh = mvt_sh_max > 0;   // M5N_MVT_SH=0: the vectors through the read-only cache instead of shared memory
@@ -1573,23 +1601,8 @@ struct Engine {
             } else {
                 mvT(K, b.aw, W.xa, N, T, W.ay, AROWS_C);
                 k_kv_T<<<T, 256, 0, K.st>>>(W.ay, b.K, b.V, b.Ki, b.ikn_w, b.ikn_b, M.eps_ln, p0);
-                if (p0 + T <= ITOP)
-                    k_attn_T<<<dim3(QHC, T), 256, 0, K.st>>>(W.ay, b.K, b.V, nullptr, p0, 1.f / 16.f, W.ao);
-                else
-                    for (int t = 0; t < T; ++t) {   // the token path's kernels a query (its indexer past ITOP)
-                        const int n = p0 + t + 1;
-                        const uint8_t* fl = nullptr;
-                        if (n > ITOP) {
-                            k_layernorm<<<1, 1024, 0, K.st>>>(W.xa + (size_t) t * N, b.iqn_w, b.iqn_b, K.iqx, N, M.eps_ln);
-                            mv2(K, b.iqb, K.iqx, K.iq);
-                            k_mv_f32<<<1, 256, N * 4, K.st>>>(b.iproj, N, IH, W.xa + (size_t) t * N, K.iw);
-                            k_idx_score<<<(n + 7) / 8, 256, 0, K.st>>>(K.iq, K.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, n, K.iscore);
-                            topk_flags(K, n);
-                            fl = K.iflag;
-                        }
-                        k_attn_f<<<QHC, HD, 0, K.st>>>(W.ay + (size_t) t * AROWS_C, b.K, b.V, n, fl, K.sc, M.ctx, 1.f / 16.f,
-                                                         W.ao + (size_t) t * QHC * HD);
-                    }
+                for(int t=0;t<T;t++)
+                    attn_core(K,b,W.xa+size_t(t)*N,W.ay+size_t(t)*AROWS_C,W.ao+size_t(t)*QHC*HD,p0+t);
                 mvT(K, b.awo, W.ao, QHC * HD, T, W.part, N);
             }
             if (b.dense || b.moe) r1 = HcRd{b.hcf_r, b.ffn_norm, W.xf}, r2 = HcRd{};
@@ -1605,7 +1618,7 @@ struct Engine {
             } else if (b.moe) {
                 mvT(K, b.su, W.xf, N, T, W.sh, FSC, 1);
                 mvT(K, b.sd, W.sh, FSC, T, W.part, N);
-                experts_w(K, b, T);
+                iq_run(K,b.mi,T,W.sel,W.lat,W.wsel,W.eh,W.ey,K.st);
                 k_join_lat_w<<<T, LAT, 0, K.st>>>(W.ey, K.X8, c, b.rnorm, W.latn, eps);
                 k_cnt_inc<<<1, 1, 0, K.st>>>(K.X8.cnt);
                 mvT(K, b.lup, W.latn + LATC * c, LAT, T, W.part, N, 0, 1);
@@ -1621,11 +1634,8 @@ struct Engine {
     }
     // both cards read toks[0 .. T) at positions p0 ..; next[t] = the greedy token after position p0 + t
     void run_window(const int* toks, int p0, int T, int* next) {
-        for (int t = 0; t < T; ++t) {
-            const uint16_t* r = M.emb + (size_t) toks[t] * N;
-            float* d = hembW + (size_t) t * N;
-            for (int i = 0; i < N; ++i) d[i] = bf2f_host(r[i]);
-        }
+        if(T<1 || T>TWMAX || p0<0 || p0+T>M.ctx)throw std::runtime_error("invalid verify range");
+        for(int t=0;t<T;t++)emb_row(toks[t],p0+t,hembW+size_t(t)*N);
         std::thread t1([&]() {
             bind_node(1);
             window(1, p0, T);
@@ -1854,7 +1864,7 @@ static void load_model(Model& M, int ctx, int slots, int nsnap, int chunk = 0, b
     for (int il = 0; il < M.nb; ++il)
         if (efl[il] > 0) M.moe_blocks.push_back(il);
     M.nmoe = (int) M.moe_blocks.size();
-    if(win || M.mtp_il>=0 || env("M5N_OLD") || env("M5N_SWEEP")) throw std::runtime_error("unsupported IQ mode");
+    if(M.mtp_il>=0 || env("M5N_OLD") || env("M5N_SWEEP")) throw std::runtime_error("unsupported IQ mode");
     std::fprintf(stderr, "m5n: %d blocks, %d MoE, ctx %d, eps %g / %g, scale %.3f\n", M.nb, M.nmoe, ctx, M.eps_rms, M.eps_ln, M.wscale);
 
     // the exchange (mapped, portable)
@@ -1955,6 +1965,8 @@ struct M5nServe : q4e::ServeEngine {
     int ctx;
     std::vector<int> toks;
     int pending = -1;
+    int checked[TWMAX]{}, window_n=0;
+    bool last_window=false;
     int snap_every = 4096;
     int chunk_min = 16;   // fewer tokens than this read one at a time (M5N_CHUNK_MIN)
     struct Snap {
@@ -1969,7 +1981,7 @@ struct M5nServe : q4e::ServeEngine {
     int vocab() const override { return VOCAB; }
     int max_context() const override { return ctx; }
     bool is_eos(int t) const override { return t == 2; }
-    int max_window() const override { return 1; }
+    int max_window() const override { return M.cards[0].win.on?TWMAX:1; }
     const std::vector<int>& tokens() const override { return toks; }
     std::string info() const override { return "model=mistral5-nano engine_build=m5n"; }
     // pictures (GENI): a run of [IMG] tokens a picture in the server's ids, the rows m5n_vis made (the model's width)
@@ -2035,6 +2047,7 @@ struct M5nServe : q4e::ServeEngine {
         snaps.push_back(Snap{pos, buf});
     }
     int rewind(int p) override {
+        last_window=false;window_n=0;
         pending = -1;
         if (p >= (int) toks.size()) return (int) toks.size();
         int best = -1;
@@ -2091,18 +2104,24 @@ struct M5nServe : q4e::ServeEngine {
         snapshot();   // the prompt's end: where the next request of this conversation most likely goes on
         return next;
     }
-    void verify(const int* win, int n, int* next) override {
-        if (n != 1) throw std::runtime_error("m5n verifies one token a window");
-        if ((int) toks.size() >= ctx) throw std::runtime_error("the context is full");
-        next[0] = step(win[0], true);
-        pending = win[0];
+    void verify(const int* win,int n,int* next) override {
+        if(n<1 || n>max_window() || toks.size()+n>size_t(ctx) || window_n)throw std::runtime_error("verify range");
+        std::copy(win,win+n,checked);
+        window_n=n;last_window=n>1;
+        if(last_window)E.run_window(win,int(toks.size()),n,next);
+        else next[0]=step(win[0],true);
     }
     void commit(int a) override {
-        if (a != 0 || pending < 0) throw std::runtime_error("m5n: commit without its verify");
-        toks.push_back(pending);
-        pending = -1;
+        if(a<0 || a>=window_n)throw std::runtime_error("invalid accepted prefix");
+        if(last_window)E.window_keep(a,window_n);
+        toks.insert(toks.end(),checked,checked+a+1);
+        window_n=0;
     }
     const float* logits(int r) override {
+        if(last_window){
+            if(r<0 || r>=window_n)throw std::runtime_error("bad verify row");
+            E.window_logits(r);return E.hlog;
+        }
         if (r != 0) return nullptr;
         for (int c = 0; c < NC; ++c) {
             CK(cudaSetDevice(c));
@@ -2117,10 +2136,12 @@ static int serve_main(int argc, char** argv) {
     const int nsnap = env("M5N_SNAPS") ? std::max(0, atoi(env("M5N_SNAPS"))) : 12;
     const int chunk = env("M5N_CHUNK") ? std::max(0, atoi(env("M5N_CHUNK"))) : 1024;   // 0: the prompt one token at a time
     Model* M = new Model(a.model);
-    load_model(*M, a.max_ctx, -1, nsnap, chunk);
+    if(a.lookup<0 || a.lookup>3 || a.spec)throw std::runtime_error("lookup 0..3 only");
+    load_model(*M,a.max_ctx,-1,nsnap,chunk,a.lookup>0);
     Engine* E = new Engine(*M);
     engine_env(*E);
     if (chunk > 0) CK(cudaHostAlloc((void**) &E->hembT, (size_t) chunk * N * 4, cudaHostAllocPortable));
+    if(a.lookup)CK(cudaHostAlloc((void**)&E->hembW,size_t(TWMAX)*N*4,cudaHostAllocPortable));
     M5nServe S(*M, *E, a.max_ctx);
     return q4e::serve(S, a);
 }
@@ -2166,7 +2187,8 @@ int main(int argc, char** argv) {
     const int chunk = env("M5N_CHUNK") ? std::max(0, atoi(env("M5N_CHUNK"))) : 0;   // the prompt in chunks of this many (phase 3)
     int wT = env("M5N_WIN") ? std::min(TWMAX, std::max(1, atoi(env("M5N_WIN")))) : 1;   // verify windows of wT tokens (phase 4 test)
     const int mtpk = env("M5N_MTP_K") ? std::min(TWMAX - 1, std::max(0, atoi(env("M5N_MTP_K")))) : 0;   // MTP drafts a window (phase 4)
-    if (mtpk > 0) wT = mtpk + 1;
+    if(mtpk || toks.empty() || gen<0 || toks.size()+size_t(gen)+TWMAX>size_t(ctx))
+        throw std::runtime_error("unsupported MTP or invalid dimensions");
     int drafts[TWMAX] = {};
     Model M(model);
     load_model(M, ctx, slots, 0, chunk, wT > 1);

@@ -1,5 +1,9 @@
 # Scream-P100-IQ
 
+**Built on [Scream-P100](https://github.com/Megla123/Scream-P100) by [Megla123](https://github.com/Megla123) and contributors.**
+
+Local RC2 candidate: Long uses optimized Q4_K decoding, paired Q5_K verification and up to three prompt-lookup drafts.
+
 An unofficial, experimental derivative of [Megla123/Scream-P100](https://github.com/Megla123/Scream-P100) for **two Tesla P100 PCIe 16 GB** cards. Runs one specific 24.92 GiB Unsloth Mistral 5 Nano GGUF with all 14,336 routed experts split across both GPUs. No model files or binaries included. See [NOTICE](NOTICE.md).
 
 **Credits:** Thanks to [Megla123](https://github.com/Megla123) and the Scream-P100 contributors for the native m5n engine and their work on Pascal. This independent IQ adaptation was developed with extensive AI assistance from GPT-6.3 Astra and tested on physical dual-P100 hardware. It is an experimental community project, with no guaranteed support or performance on other machines.

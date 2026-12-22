@@ -164,3 +164,119 @@ static void iq_dispatch(IQWeights w,int n,const PfTile* tiles,const int* order,
     }
 #undef IQ_CASE
 }
+
+#ifndef IQ_Q5_VERIFY_RPW
+#define IQ_Q5_VERIFY_RPW 1
+#endif
+#ifndef IQ_Q5_VERIFY_SMS
+#define IQ_Q5_VERIFY_SMS 56
+#endif
+static_assert(IQ_Q5_VERIFY_RPW==1 || IQ_Q5_VERIFY_RPW==2 || IQ_Q5_VERIFY_RPW==4,
+              "IQ_Q5_VERIFY_RPW must be 1, 2 or 4");
+static_assert(IQ_Q5_VERIFY_SMS>0, "IQ_Q5_VERIFY_SMS must be positive");
+template<int T>
+__global__ void q5verify(const uint8_t* w,int cols,const float* x,float* y,int act,int ldx,int ldy){
+#if IQ_Q5_VERIFY_RPW > 1
+    // Opt-in (IQ_Q5_VERIFY_RPW=2 or 4): RPW output rows per warp share each
+    // input load, while every row's Q5_K block is decoded once per lane for
+    // all T target rows. The launch contract stays rows = gridDim.x * 8.
+    // Groups of RPW rows are spread over a multiple of IQ_Q5_VERIFY_SMS
+    // active blocks (GP100: 56 SMs), so the shorter grid stays balanced.
+    constexpr int R=IQ_Q5_VERIFY_RPW;
+    const int rows=gridDim.x*8;
+    const int l=threadIdx.x&31;
+    const int groups=rows/R;
+    const int minb=(groups+7)/8;
+    const int rounded=((minb+IQ_Q5_VERIFY_SMS-1)/IQ_Q5_VERIFY_SMS)*IQ_Q5_VERIFY_SMS;
+    const int active=rounded<gridDim.x?rounded:gridDim.x;
+    if(blockIdx.x>=active)return;
+    const int q=groups/active, rem=groups%active;
+    const int g0=blockIdx.x*q+(blockIdx.x<rem?blockIdx.x:rem);
+    const int ng=q+(blockIdx.x<rem?1:0);
+    const int warp=threadIdx.x>>5;
+    if(warp>=ng)return;
+    const int r=(g0+warp)*R;
+    const int nb=cols/256;
+    const uint8_t* p[R];
+#pragma unroll
+    for(int u=0;u<R;u++)p[u]=w+size_t(r+u)*nb*176;
+    float sum[R][T]={};
+#pragma unroll 1
+    for(int j=0;j<nb;j++){
+        // Keep each decoded weight in FP32 and apply it to all T rows in order.
+        const uint8_t* b[R];
+        float d[R],m[R];
+        unsigned hi[R],sl[R],ml[R],sh[R],mh[R];
+#pragma unroll
+        for(int u=0;u<R;u++){
+            b[u]=p[u]+176*j;
+            const uint4 v=__ldg(reinterpret_cast<const uint4*>(b[u]));
+            d[u]=__half2float(__ushort_as_half(v.x&65535));
+            m[u]=__half2float(__ushort_as_half(v.x>>16));
+            hi[u]=b[u][16+l];
+            sl[u]=v.y&0x3f3f3f3f;
+            ml[u]=v.z&0x3f3f3f3f;
+            sh[u]=(v.w&0x0f0f0f0f)|((v.y>>2)&0x30303030);
+            mh[u]=((v.w>>4)&0x0f0f0f0f)|((v.z>>2)&0x30303030);
+        }
+#pragma unroll
+        for(int g=0;g<8;g++){
+            float xv[T];
+#pragma unroll
+            for(int t=0;t<T;t++)
+                xv[t]=__ldg(x+t*ldx+256*j+32*g+l);
+            const int shift=(g&3)*8;
+#pragma unroll
+            for(int u=0;u<R;u++){
+                const int sc=((g<4?sl[u]:sh[u])>>shift)&63;
+                const int mn=((g<4?ml[u]:mh[u])>>shift)&63;
+                const int qi=((b[u][48+32*(g/2)+l]>>(4*(g&1)))&15)|(((hi[u]>>g)&1)<<4);
+                const float weight=d[u]*float(sc*qi)-m[u]*float(mn);
+#pragma unroll
+                for(int t=0;t<T;t++)
+                    sum[u][t]=fmaf(weight,xv[t],sum[u][t]);
+            }
+        }
+    }
+#pragma unroll
+    for(int u=0;u<R;u++){
+#pragma unroll
+        for(int t=0;t<T;t++){
+            const float v=warp_sum(sum[u][t]);
+            if(!l)y[t*ldy+r+u]=act?relu2c(v):v;
+        }
+    }
+#else
+    int r=blockIdx.x*8+(threadIdx.x>>5),l=threadIdx.x&31;
+    const auto* p=w+size_t(r)*(cols/256)*176;
+    float sum[T]={};
+    for(int j=0;j<cols/256;j++){
+
+        // Every lane uses the same scale bytes; decode the three words once per block.
+        const auto* b=p+176*j;
+        const uint4 v=__ldg(reinterpret_cast<const uint4*>(b));
+        const float d=__half2float(__ushort_as_half(v.x&65535));
+        const float m=__half2float(__ushort_as_half(v.x>>16));
+        const unsigned hi=b[16+l];
+        const unsigned sl=v.y&0x3f3f3f3f, ml=v.z&0x3f3f3f3f;
+        const unsigned sh=(v.w&0x0f0f0f0f)|((v.y>>2)&0x30303030);
+        const unsigned mh=((v.w>>4)&0x0f0f0f0f)|((v.z>>2)&0x30303030);
+#pragma unroll
+        for(int g=0;g<8;g++){
+            const int shift=(g&3)*8;
+            const int sc=((g<4?sl:sh)>>shift)&63;
+            const int mn=((g<4?ml:mh)>>shift)&63;
+            const int q=((b[48+32*(g/2)+l]>>(4*(g&1)))&15)|(((hi>>g)&1)<<4);
+            const float weight=d*float(sc*q)-m*float(mn);
+#pragma unroll
+            for(int t=0;t<T;t++)
+                sum[t]=fmaf(weight,x[t*ldx+256*j+32*g+l],sum[t]);
+        }
+    }
+#pragma unroll
+    for(int t=0;t<T;t++){
+        const float v=warp_sum(sum[t]);
+        if(!l)y[t*ldy+r]=act?relu2c(v):v;
+    }
+#endif
+}
