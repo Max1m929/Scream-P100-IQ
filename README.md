@@ -6,7 +6,7 @@
 
 Long now reuses Q4_K scales, verifies Q5_K rows in pairs and checks up to three prompt-lookup guesses at once. No draft model required. In one 128,331-token development workload, decode rose from **42.27 to 53.09 tok/s**; total task time fell from 409.29 to 404.27 seconds because reading dominated. [Measurements and limitations](BENCHMARKS.md#rc2-long).
 
-**Upgrading from RC1:** check out the new tag, rerun the build below and restart the launcher with `--profile long`. Reuse the same verified weights and projector. Allow for additional GPU memory for verification windows. To roll back, check out `v0.1.0-rc.1` and rebuild.
+**Upgrading from RC1:** check out the new tag, rerun the build below and restart the launcher with `python run.py long` and your usual model arguments. Reuse the same verified weights and projector. Allow for additional GPU memory for verification windows. To roll back, check out `v0.1.0-rc.1` and rebuild.
 
 An unofficial, experimental derivative of [Megla123/Scream-P100](https://github.com/Megla123/Scream-P100) for **two Tesla P100 PCIe 16 GB** cards. Runs one specific 24.92 GiB Unsloth Mistral 5 Nano GGUF with all 14,336 routed experts split across both GPUs. No model files or binaries included. See [NOTICE](NOTICE.md).
 
