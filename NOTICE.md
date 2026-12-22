@@ -9,3 +9,7 @@ Unofficial modifications; no upstream endorsement. See LICENSE for the upstream 
 - IQ codebooks derived from ggml-common.h in ggml-org/llama.cpp `b8cf501a3b19f7c474770e1af8dc87d58af4f9de`. See [ggml authors' MIT license](engine-m5n/src/third_party/llama-LICENSE). llama.cpp libraries are built separately.
 - Engineering references include Project Maya, Kmic-68 and Strata. The experimental draft engines are outside this source package.
 - Mistral AI's weights and the Unsloth and ggml-org GGUF files are separate and subject to their own terms. See the [original model card](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview).
+
+## Artwork
+
+The banner and social preview use a stylized line drawing based on the product image in the [NVIDIA Tesla P100 PCIe datasheet](https://www.nvidia.com/content/dam/en-zz/Solutions/Data-Center/tesla-p100/pdf/nvidia-tesla-p100-PCIe-datasheet.pdf). Original product image © NVIDIA.
