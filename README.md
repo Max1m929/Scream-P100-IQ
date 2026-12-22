@@ -2,11 +2,17 @@
 
 **Built on [Scream-P100](https://github.com/Megla123/Scream-P100) by [Megla123](https://github.com/Megla123) and contributors.**
 
-Local RC2 candidate: Long uses optimized Q4_K decoding, paired Q5_K verification and up to three prompt-lookup drafts.
+**Update · 22 December 2026 · [v0.1.0-rc.2](https://github.com/Max1m929/Scream-P100-IQ/releases/tag/v0.1.0-rc.2) — faster Long (128K) decoding**
+
+Long now reuses Q4_K scales, verifies Q5_K rows in pairs and checks up to three prompt-lookup guesses at once. No draft model required. In one 128,331-token development workload, decode rose from **42.27 to 53.09 tok/s**; total task time fell from 409.29 to 404.27 seconds because reading dominated. [Measurements and limitations](BENCHMARKS.md#rc2-long).
+
+**Upgrading from RC1:** check out the new tag, rerun the build below and restart the launcher with `--profile long`. Reuse the same verified weights and projector. Allow for additional GPU memory for verification windows. To roll back, check out `v0.1.0-rc.1` and rebuild.
 
 An unofficial, experimental derivative of [Megla123/Scream-P100](https://github.com/Megla123/Scream-P100) for **two Tesla P100 PCIe 16 GB** cards. Runs one specific 24.92 GiB Unsloth Mistral 5 Nano GGUF with all 14,336 routed experts split across both GPUs. No model files or binaries included. See [NOTICE](NOTICE.md).
 
 **Credits:** Thanks to [Megla123](https://github.com/Megla123) and the Scream-P100 contributors for the native m5n engine and their work on Pascal. This independent IQ adaptation was developed with extensive AI assistance from GPT-6.3 Astra and tested on physical dual-P100 hardware. It is an experimental community project, with no guaranteed support or performance on other machines.
+
+### Previous release: RC1
 
 **RC1 — tested on Linux, two Tesla P100 PCIe 16 GB, 32 GiB host RAM.** Both profiles were rebuilt from the source ZIP in a fresh directory and Python environment on the development T5820. Both passed local GPU inference, prefix reuse, image recognition and a tool-call check. This is a same-machine smoke test, not yet an independent replication.
 
@@ -15,7 +21,7 @@ An unofficial, experimental derivative of [Megla123/Scream-P100](https://github.
 | Fast | 65,536 | 4,029 tokens | 378.7 tok/s | 0.49 s |
 | Long | 131,072 | 4,029 tokens | 376.3 tok/s | 0.55 s |
 
-Use **Fast** for higher writing speed and **Long** if your working set exceeds 64k. The table measures a short input, not a full context. [Results, longer tests and limitations](BENCHMARKS.md).
+Choose **Fast** for 64K or **Long** for 128K. The table measures a short input, not a full context. [Results, longer tests and limitations](BENCHMARKS.md).
 
 Single user, one active conversation. No MTP, session parking, managed LAN proxy or automatic power adjustment in this edition.
 
