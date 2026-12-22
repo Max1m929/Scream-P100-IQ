@@ -112,17 +112,7 @@ Run `python tests/test_launcher.py` for the CPU-only launcher checks. To smoke-t
 
 ## Architecture
 
-```mermaid
-flowchart TD
-    C["Local client"] --> API["OpenAI-compatible API"]
-    API --> E["Native CUDA engine"]
-    V["Optional CPU vision encoder"] --> E
-    W["24.92 GiB mixed IQ weights"] --> E
-    E --> A["P100 0 · 16 GB"]
-    E --> B["P100 1 · 16 GB"]
-    A <--> H["Host exchange"]
-    H <--> B
-```
+![The local API feeds a native CUDA engine with mixed IQ weights and optional CPU vision. Two 16 GB P100s exchange results through host memory.](assets/architecture.png)
 
 ## Features and limits
 
