@@ -146,3 +146,34 @@ Setup: actual public repository files at commit 30ea538 (README.md, BENCHMARKS.m
 
 Window note: benchmark completed 40/40 correct and wrote repo-bench-results.json. A line-ending mistake in the patched restore script caused the automatic restore step to fail; the script was converted to LF and RC3 was restored manually and verified (196608, native_vision, 125 W, NRestarts=0). Future restore waits for VRAM release before checking memory.
 
+## Multi-step Harbor agent benchmark (23 December 2026)
+
+Actual Harbor repository files were copied into isolated sandboxes (BALANCE.md, README.md, AGENTS.md, tools/harbor_views.py). Each agent run used a real tool loop: list_files, read_file, write_file, run_tests, with at most 7 model turns. Two tasks:
+
+- harbor_views: read and edit tools/harbor_views.py to add camera lighthouse with position (10,20,30), target (40,50,60), preserving existing cameras; run tests and reply DONE.
+- harbor_summary: read BALANCE.md and README.md, write build/harbor-summary.json with wave_counts [4,7,10], node_tests 73, python_tests 6, depot_map_id depot06_shift; run tests and reply DONE.
+
+Setup: integrated branch server and m5n-rc4branch, temperature 0.2, top_p 0.95, max_tokens 3072 per turn, seeds 71 and 117, arms low/high/budget256/budget512, 16 runs total. Correctness required independently passing tests, all required tool steps in the trace (list/read/write/run_tests), and a clean DONE finish.
+
+| Arm | Correct | Total wall s | Turns | Completion | Reasoning | Answer | Tool | Control | Forced transitions |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| low | 4/4 | 40.97 | 20 | 1322 | 230 | 8 | 1048 | 36 | 0 |
+| high | 4/4 | 47.43 | 20 | 1647 | 552 | 8 | 1048 | 39 | 0 |
+| budget256 | 2/4 | 87.13 | 24 | 3906 | 1634 | 4 | 2229 | 39 | 2 |
+| budget512 | 4/4 | 47.77 | 20 | 1647 | 552 | 8 | 1048 | 39 | 0 |
+
+Results:
+- Low, High and budget512 completed both tasks at both seeds (4/4 each). Low was fastest and used 19.7 % fewer completion tokens than High, mostly by using 230 vs 552 reasoning tokens.
+- budget512 never reached its limit on these tasks (forced=0); it behaved like High in this small suite.
+- budget256 failed both harbor_views runs (2/4 overall): in both seeds it looped rewriting the file for the full 7-turn cap, made one forced reasoning transition, never called run_tests and never sent the final DONE. The final file happened to pass the independent test, but the multi-step trace and clean finish were incomplete. harbor_summary passed in both seeds. This is a real multi-step agent failure correlated with the tighter cap; causality is not isolated by a larger sample.
+- Tool tokens dominated agent completion (1048 of 1322 low completion tokens; 79 %), because each write_file call carries the edited file. Reasoning reduction alone therefore has limited effect on agent wall time; tool-call shaping and number of turns matter.
+- Cache: each subsequent model turn after a tool result reused the prior prefix (restored sum 19731 tokens over 20 low turns, 20640 over 20 high turns, 20640 over 20 budget512 turns, 28672 over 24 budget256 turns). Full fallback occurred only on the first/early turns (3/20 low, 4/20 high, 4/20 budget512, 4/24 budget256), confirming that reasoning replay plus tool results keeps multi-turn prefixes cache-friendly.
+
+### Recommendation after Harbor agent benchmark
+
+- Harness .29.5 default remains Low for multi-step agent work; High is safe and gave 4/4 as well, but was slower on this suite. Keep effort stable per session and replay reasoning/tool history for cache.
+- Do not use reasoning_budget 256 as a default for agent loops: it caused incomplete loops and repeated file rewrites on both seeds. Budget 512 passed but provided no benefit over plain High on these tasks; keep budgets opt-in for future harder tasks and validate per task class.
+- RC4 release configuration remains RC4 Long 192k Q8 with IQ_RC4_DIAG=1, M5N_CACHE_META=1, host exchange, lookup 3, snapshots 2, chunk 512, 125 W, 70/73 C guard; Harness requests Low explicitly.
+
+Artifacts: gpu/agent-bench-results.json, gpu/agent-window.log. Window restored RC3 and verified props 196608, native_vision, 125 W, NRestarts=0.
+
