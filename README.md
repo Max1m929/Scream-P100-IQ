@@ -2,30 +2,34 @@
 
 ![Scream-P100-IQ — Mistral 5 Nano on two Tesla P100 16 GB cards. 95B parameters, 128K context, 32 GB system RAM.](assets/banner.png)
 
-[![Release: RC2](https://img.shields.io/badge/pre--release-RC2-2463a0)](https://github.com/Max1m929/Scream-P100-IQ/releases/tag/v0.1.0-rc.2)
+[![Release: RC3](https://img.shields.io/badge/pre--release-RC3-2463a0)](https://github.com/Max1m929/Scream-P100-IQ/releases/tag/v0.1.0-rc.3)
 [![CUDA 12.9](https://img.shields.io/badge/CUDA-12.9-49761c)](#build)
 [![Pascal sm_60](https://img.shields.io/badge/Pascal-sm__60-46586a)](#tested-hardware)
 [![License: MIT](https://img.shields.io/badge/license-MIT-6c47a8)](LICENSE)
 
 Run **Mistral 5 Nano 95B** locally on two 16 GB Tesla P100s. This independent adaptation of **[Scream-P100](https://github.com/Megla123/Scream-P100) by [Megla123](https://github.com/Megla123) and contributors** keeps all 14,336 routed experts in GPU memory. Tested on a Dell workstation with 32 GB of system RAM.
 
-**[Quick start](#quick-start) · [Download RC2](https://github.com/Max1m929/Scream-P100-IQ/releases/tag/v0.1.0-rc.2) · [Benchmarks](BENCHMARKS.md#rc2-long) · [Original engine](https://github.com/Megla123/Scream-P100)**
+**[Quick start](#quick-start) · [Download RC3](https://github.com/Max1m929/Scream-P100-IQ/releases/tag/v0.1.0-rc.3) · [Benchmarks](BENCHMARKS.md#rc3) · [Original engine](https://github.com/Megla123/Scream-P100)**
 
 | Decode | Prefill | Fresh input | System RAM |
 |:---:|:---:|:---:|:---:|
-| **53.09 tok/s** | **330.21 tok/s** | **128,331 tokens** | **32 GB** |
+| **52.38 tok/s** | **327.78 tok/s** | **192,474 tokens** | **32 GB** |
 
-One Long development run on two P100s at 125 W each. Decode covers the first 355 output tokens. Rates vary with workload and prompt reuse.
+One RC3 Long development run at 125 W per card. The 196,608-token window includes prompt and output. Rates depend on workload and cache reuse.
 
-## What's new in RC2
+## What's new in RC3
 
-Long now reuses Q4_K scaling information and verifies Q5_K rows in pairs. When text repeats, the engine proposes up to three tokens from the conversation and checks them together. No extra draft weights are needed.
+| Profile | Window | K/V cache | Choose it for |
+|---|---:|---|---|
+| Fast | 65,536 | FP16 | Shorter sessions with the original Fast engine |
+| Precision | 131,072 | FP16 | RC2-style cache precision with faster IQ kernels |
+| Long | 196,608 | Q8_0 | Larger projects; indexer keys stay FP16 |
 
-![Previous Long versus RC2: decode 42.27 to 53.09 tokens per second; multi-file task 10.84 to 9.10 seconds; German editing 9.23 to 7.29 seconds.](assets/benchmarks.svg)
+Precision and Long use coalesced expert reads, revised IQ unpacking, shared-memory swizzling and fixed three-token prompt lookup. The model weights are identical. Precision matched RC2 logits byte for byte on the parity fixture. Long uses a lossy cache: it matched 127/127 top choices on a separate fixture but changed logits.
 
-In the 128K comparison, the engine accepted 91 of 132 guesses. That cut generation from 354 to 263 rounds. **Decode throughput rose 25.6%**, while the whole task took **1.2% less time** (409.29 → 404.27 s) because reading the prompt dominated. The two shorter tasks are means of four runs per configuration. [Method, thermal results and limitations](BENCHMARKS.md#rc2-long).
+On the same 64,406-token task, Long took 200.42 s versus 208.51 s for RC2, with fewer generated tokens. German editing took **9.43 s versus 7.34 s** in the short screen. These are single comparisons. [Measurements and limitations](BENCHMARKS.md#rc3).
 
-**Upgrading from RC1?** Check out `v0.1.0-rc.2`, [rebuild](#build) and restart with `python run.py long "$MODEL"`. Reuse the same weights and projector. Verification needs additional VRAM. To roll back, check out `v0.1.0-rc.1` and rebuild.
+**Upgrading from RC2:** Rebuild from a clean checkout. The command `python run.py long "$MODEL"` now selects Q8 at 192K. Use `python run.py precision "$MODEL"` for FP16 at 128K. To roll back, rebuild [RC2](https://github.com/Max1m929/Scream-P100-IQ/releases/tag/v0.1.0-rc.2) separately and use its Long profile. Reuse the same weights and projector.
 
 ## Why an IQ adaptation?
 
@@ -50,10 +54,10 @@ The smaller model uses more aggressive quantization. Matching results between IQ
 
 ## Quick start
 
-Choose **Fast** for a 65,536-token window or **Long** for 131,072 tokens with prompt lookup. Run one profile at a time. The release contains source code; obtain the [weights](#weights) separately.
+Run one profile at a time. The release contains source code; obtain the [weights](#weights) separately.
 
 ```bash
-git clone --branch v0.1.0-rc.2 https://github.com/Max1m929/Scream-P100-IQ.git
+git clone --branch v0.1.0-rc.3 https://github.com/Max1m929/Scream-P100-IQ.git
 cd Scream-P100-IQ
 ```
 
@@ -75,7 +79,7 @@ python -m pip install "$LLAMA_DIR/gguf-py" jinja2
 NVCC=/usr/local/cuda-12.9/bin/nvcc bash build.sh
 ```
 
-If the pinned CPU llama and mtmd shared libraries are already built in `$LLAMA_DIR/build/bin`, set `BUILD_LLAMA=0`. Both CUDA binaries use the same local ggml-base library for dense weight and embedding conversion. The `long/` files overlay the common sources in a separate build directory.
+If the pinned CPU llama and mtmd shared libraries are already built in `$LLAMA_DIR/build/bin`, set `BUILD_LLAMA=0`. All three CUDA binaries use the same local ggml-base library for dense weight and embedding conversion. Precision overlays the common sources with `precision/`; Long then applies `long/`. Each has its own build directory.
 
 ## Weights
 
@@ -94,7 +98,8 @@ export IQ_API_KEY="$(python -c 'import secrets; print(secrets.token_hex(32))')"
 export MODEL=/path/to/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
 python run.py fast "$MODEL" --verify-only
 python run.py fast "$MODEL"
-# or, after stopping Fast:
+# Alternatives, one at a time, after stopping Fast:
+# python run.py precision "$MODEL"
 # python run.py long "$MODEL" --mmproj /path/to/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf
 ```
 

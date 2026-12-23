@@ -360,14 +360,15 @@ __global__ void k_layernorm_T(const float* __restrict__ x, const float* __restri
 
 // ------------------------------------------------------------------ MQA over a chunk
 // K / V rows of every token (k_kv_store), the indexer's k (k_layernorm over 128 + k_idx_store): grid T, 256 threads
-__global__ void k_kv_T(const float* __restrict__ ay, __half* __restrict__ K, __half* __restrict__ V, __half* __restrict__ Ki,
-                       const float* __restrict__ ikw, const float* __restrict__ ikb, float eps, int p0) {
+__global__ void k_kv_T(const float* __restrict__ ay, kv192::Row* __restrict__ K, kv192::Row* __restrict__ V, __half* __restrict__ Ki,
+                       const float* __restrict__ ikw, const float* __restrict__ ikb, float eps, int p0, int ctx) {
+    if (!kv192::valid(p0,ctx) || blockIdx.x >= unsigned(ctx-p0) || blockDim.x != 256) { asm volatile("trap;"); return; }
     __shared__ float red[32];
     const int tok = blockIdx.x, i = threadIdx.x;
     const float* a = ay + (size_t) tok * AROWS_C;
     const size_t pos = (size_t) p0 + tok;
-    K[pos * HD + i] = __float2half(a[QHC * HD + i]);
-    V[pos * HD + i] = __float2half(a[QHC * HD + HD + i]);
+    kv192::put(K[pos], (a + QHC * HD)[i]);
+    kv192::put(V[pos], (a + QHC * HD)[HD+i]);
     // k_layernorm with 128 threads: here 256, the second half adds zeros (the same tree)
     const float x = i < ID ? a[QHC * HD + 2 * HD + i] : 0.f;
     const float mean = block_sum(i < ID ? x : 0.f, red) / ID;
@@ -515,6 +516,75 @@ __global__ void __launch_bounds__(IK3, 3) k_idx_score_T3(const float* __restrict
             s = fmaf(fmaxf(d, 0.f), ws[a][h], s);
         }
         score[(size_t) (q0 + a) * ctx + p] = s;
+    }
+}
+// 22 Dec: the indexer's scores as a tiled matrix product (as k_attn5_s): a tile = 8 queries x 4 heads by 256 keys, a step = 16 of the 128
+// dimensions of the keys' rows widened into shared memory, a lane 8 of the 32 query rows x 4 keys. A dot is one f32 chain over the
+// dimensions (T3: 32 chains and a tree: other last bits, as exact); a query's score = its heads' max(dot, 0) . weight in T3's order.
+// grid (ceil(nmax / IK5), ceil(NQ / IQ5)), 256 threads
+constexpr int IQ5 = 8, IK5 = 256;
+__global__ void __launch_bounds__(256, 3) k_idx_score_T5(const float* __restrict__ q, const float* __restrict__ w, float wscale,
+                                                         const __half* __restrict__ Ki, int p0, int t0, int nq,
+                                                         float* __restrict__ score, int ctx) {
+    static_assert(IH == 4 && ID == 128, "k_idx_score_T5: 4 heads of 128");
+    __shared__ __align__(16) float xs[16][IQ5 * IH + 4];
+    __shared__ __align__(16) float ws[16][IK5 + 4];
+    const int q0 = blockIdx.y * IQ5, nqb = min(IQ5, nq - q0), t = threadIdx.x, lane = t & 31, wp = t >> 5;
+    const int k0 = blockIdx.x * IK5, last = p0 + t0 + q0 + nqb;   // the keys before last are some query's
+    if (k0 >= last) return;
+    const int qg = wp & 3, kc = (wp >> 2) * 128 + lane * 4;       // this lane's rows qg * 8 .. + 7 (queries q0 + 2 qg, + 1), its keys k0 + kc .. + 3
+    const uint4* kr = (const uint4*) (Ki + (size_t) min(k0 + t, last - 1) * ID);
+    // this thread's query values a step: row t & 31, dimensions 2 (t >> 5), + 1
+    const int xr = t & 31, xd = wp * 2;
+    const float* qr = xr / IH < nqb ? q + ((size_t) (t0 + q0 + xr / IH) * IH + (xr & 3)) * ID + xd : nullptr;
+    uint4 a = __ldg(kr), b = __ldg(kr + 1);
+    float2 x = make_float2(0.f, 0.f);
+    if (qr) x = *(const float2*) qr;
+    float acc[8][4] = {};
+    for (int s = 0; s < ID / 16; ++s) {
+        __syncthreads();
+        {
+            const uint32_t u[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&u[j]));
+                ws[2 * j][t] = f.x, ws[2 * j + 1][t] = f.y;
+            }
+            xs[xd][xr] = x.x, xs[xd + 1][xr] = x.y;
+        }
+        __syncthreads();
+        if (s + 1 < ID / 16) {
+            a = __ldg(kr + 2 * s + 2), b = __ldg(kr + 2 * s + 3);
+            if (qr) x = *(const float2*) (qr + (s + 1) * 16);
+        }
+#pragma unroll
+        for (int d = 0; d < 16; ++d) {
+            const float4 v0 = *(const float4*) &xs[d][qg * 8], v1 = *(const float4*) &xs[d][qg * 8 + 4], k = *(const float4*) &ws[d][kc];
+            const float v[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                acc[i][0] = fmaf(v[i], k.x, acc[i][0]), acc[i][1] = fmaf(v[i], k.y, acc[i][1]);
+                acc[i][2] = fmaf(v[i], k.z, acc[i][2]), acc[i][3] = fmaf(v[i], k.w, acc[i][3]);
+            }
+        }
+    }
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+        const int qi = q0 + 2 * qg + e, p = k0 + kc, n = p0 + t0 + qi + 1;
+        if (qi >= nq || p >= n) continue;
+        float o[4] = {};
+#pragma unroll
+        for (int h = 0; h < IH; ++h) {
+            const float wh = w[(size_t) (t0 + qi) * IH + h] * wscale;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) o[j] = fmaf(fmaxf(acc[e * IH + h][j], 0.f), wh, o[j]);
+        }
+        float* out = score + (size_t) qi * ctx + p;
+        if (p + 3 < n && (((size_t) out) & 15) == 0) *(float4*) out = make_float4(o[0], o[1], o[2], o[3]);
+        else
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                if (p + j < n) out[j] = o[j];
     }
 }
 // the ITOP largest of a query's n scores as a list of positions in ascending order (ties: the earlier positions first, as
@@ -731,7 +801,7 @@ __global__ void __launch_bounds__(1024) k_topk_list_T2(const float* __restrict__
 }
 // attention of every token's 8 heads over its keys (all positions 0 .. pos, or the ITOP of its list past ITOP): k_attn_f's
 // arithmetic in position order. grid (QHC, T), 256 threads; s: scratch [T][QHC][ITOP]
-__global__ void __launch_bounds__(256) k_attn_T(const float* __restrict__ ay, const __half* __restrict__ K, const __half* __restrict__ V,
+__global__ void __launch_bounds__(256) k_attn_T(const float* __restrict__ ay, const kv192::Row* __restrict__ K, const kv192::Row* __restrict__ V,
                                                 const int* __restrict__ list, int p0, float scale, float* __restrict__ ao) {
     __shared__ float qs[HD];
     __shared__ float red[32];
@@ -746,10 +816,9 @@ __global__ void __launch_bounds__(256) k_attn_T(const float* __restrict__ ay, co
     float mx = -INFINITY;
     for (int i = w; i < m; i += 8) {
         const int p = sel ? L[i] : i;
-        const __half* k = K + (size_t) p * HD;
         float d = 0.f;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) d = fmaf(qs[lane + 32 * j], __half2float(k[lane + 32 * j]), d);
+        for (int j = 0; j < 8; ++j) d = fmaf(qs[lane + 32 * j], kv192::get(K[p], lane + 32 * j), d);
         d = warp_sum(d) * scale;
         if (lane == 0) s[i] = d;
         mx = fmaxf(mx, d);
@@ -769,7 +838,7 @@ __global__ void __launch_bounds__(256) k_attn_T(const float* __restrict__ ay, co
     float acc = 0.f;
     for (int i = 0; i < m; ++i) {
         const int p = sel ? L[i] : i;
-        acc = fmaf(s[i], __half2float(V[(size_t) p * HD + t]), acc);
+        acc = fmaf(s[i], kv192::get(V[p], t), acc);
     }
     ao[(size_t) tok * QHC * HD + h * HD + t] = acc / sum;
 }
@@ -778,7 +847,7 @@ __global__ void __launch_bounds__(256) k_attn_T(const float* __restrict__ ay, co
 // once for NH heads instead of once a head: the scores (a warp a key, k_attn_f's dot and shuffle tree a head), each head's max,
 // its exp and sum (thread t: i = t, t + 256, ..., then block_sum), its V chain in list order. grid (QHC / NH, T), 256 threads
 template <int NH>
-__global__ void __launch_bounds__(256) k_attn_T4(const float* __restrict__ ay, const __half* __restrict__ K, const __half* __restrict__ V,
+__global__ void __launch_bounds__(256) k_attn_T4(const float* __restrict__ ay, const kv192::Row* __restrict__ K, const kv192::Row* __restrict__ V,
                                                  const int* __restrict__ list, int p0, float scale, float* __restrict__ ao) {
 
     __shared__ float qs[NH][HD];
@@ -799,10 +868,9 @@ __global__ void __launch_bounds__(256) k_attn_T4(const float* __restrict__ ay, c
 #pragma unroll 2
     for (int i = w; i < m; i += 8) {
         const int p = sel ? L[i] : i;
-        const __half* k = K + (size_t) p * HD;
         float kv[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) kv[j] = __half2float(k[lane + 32 * j]);
+        for (int j = 0; j < 8; ++j) kv[j] = kv192::get(K[p], lane + 32 * j);
 #pragma unroll
         for (int h = 0; h < NH; ++h) {
             float d = 0.f;
@@ -838,12 +906,132 @@ __global__ void __launch_bounds__(256) k_attn_T4(const float* __restrict__ ay, c
 #pragma unroll 4
     for (int i = 0; i < m; ++i) {
         const int p = sel ? L[i] : i;
-        const float v = __half2float(V[(size_t) p * HD + t]);
+        const float v = kv192::get(V[p], t);
 #pragma unroll
         for (int h = 0; h < NH; ++h) acc[h] = fmaf(s[h][i], v, acc[h]);
     }
 #pragma unroll
     for (int h = 0; h < NH; ++h) ao[(size_t) tok * QHC * HD + (h0 + h) * HD + t] = acc[h] / sum[h];
+}
+
+__device__ __forceinline__ __half2 as_h2(uint32_t u) { return *(__half2*) &u; }
+// ------------------------------------------------------------------ 22 Dec: a chunk's attention as two tiled matrix products. k_attn_T4
+// ran at ~1 TFLOPS (8 two-byte loads and a shuffle tree a key and head); these three take 9 ms a chunk of 2048 where it took 36.
+// S [T][QHC][ITOP] is scratch, sum [T][QHC].
+// 1. k_attn5_s: the scores. A tile = one token's 8 heads x 256 keys of its list, a step = 16 of the 256 dimensions: the keys' rows
+//    widened into shared memory, a lane 8 heads x 2 keys. A score is one f32 chain over the dimensions (T4: 32 chains and a tree, so the
+//    last bits differ; as exact). grid (ITOP / 256, T), 128 threads
+// 2. k_attn5_e: each head's largest score, exp, the weights' sum (T4's arithmetic). grid (QHC, T), 256 threads
+// 3. k_attn5_v: the V sums, one chain over all keys in the list's order (as T4's), a step = 16 keys' rows, a lane 8 heads x 2
+//    dimensions. grid (T), 128 threads
+constexpr int A5K = 256;
+__global__ void __launch_bounds__(128) k_attn5_s(const float* __restrict__ ay, const kv192::Row* __restrict__ K, const int* __restrict__ list, int p0,
+                                                   float scale, float* __restrict__ S) {
+    static_assert(QHC == 8 && HD == 256, "k_attn5: 8 heads of 256");
+    __shared__ __align__(16) float xs[16][QHC + 4];
+    __shared__ __align__(16) float ws[16][A5K + 4];
+    const int i0 = blockIdx.x * A5K, tok = blockIdx.y, t = threadIdx.x;
+    const int n = p0 + tok + 1, m = n > ITOP ? ITOP : n;
+    float* out = S + ((size_t) tok * QHC) * ITOP;
+    if (i0 >= m) return;
+    const float* qr = ay + (size_t) tok * AROWS_C + (t & 7) * HD + (t >> 3);
+    int krow[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int i = i0 + t + 128 * r;
+        krow[r] = i < m ? (n > ITOP ? list[(size_t) tok * ITOP + i] : i) : 0;
+    }
+    float x = qr[0];
+    float acc[8][2] = {};
+    for (int s = 0; s < HD / 16; ++s) {
+        __syncthreads();
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+#pragma unroll
+            for (int d = 0; d < 16; ++d)
+                ws[d][t + 128 * r] = kv192::get(K[krow[r]], s * 16 + d);
+        }
+        xs[t >> 3][t & 7] = x;
+        __syncthreads();
+        if (s + 1 < HD / 16) x = qr[(s + 1) * 16];
+#pragma unroll
+        for (int d = 0; d < 16; ++d) {
+            const float4 q0 = *(const float4*) &xs[d][0], q1 = *(const float4*) &xs[d][4];
+            const float q[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+            const float2 k = *(const float2*) &ws[d][2 * t];
+#pragma unroll
+            for (int h = 0; h < 8; ++h) acc[h][0] = fmaf(q[h], k.x, acc[h][0]), acc[h][1] = fmaf(q[h], k.y, acc[h][1]);
+        }
+    }
+    const int i = i0 + 2 * t;
+#pragma unroll
+    for (int h = 0; h < 8; ++h) *(float2*) (out + (size_t) h * ITOP + i) = make_float2(i < m ? acc[h][0] * scale : -INFINITY, i + 1 < m ? acc[h][1] * scale : -INFINITY);
+}
+__global__ void __launch_bounds__(256) k_attn5_e(float* __restrict__ S, int p0, float* __restrict__ sum) {
+    __shared__ float red[32];
+    __shared__ float wm[8];
+    const int h = blockIdx.x, tok = blockIdx.y, t = threadIdx.x, n = p0 + tok + 1, m = n > ITOP ? ITOP : n;
+    float* s = S + ((size_t) tok * QHC + h) * ITOP;
+    float v[ITOP / 256], mx = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < ITOP / 256; ++i) v[i] = i * 256 + t < m ? s[i * 256 + t] : -INFINITY, mx = fmaxf(mx, v[i]);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if ((t & 31) == 0) wm[t >> 5] = mx;
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 8; ++i) mx = fmaxf(mx, wm[i]);
+    float a = 0.f;
+#pragma unroll
+    for (int i = 0; i < ITOP / 256; ++i) {
+        const bool in = i * 256 + t < m;
+        const float e = in ? expf(v[i] - mx) : 0.f;
+        s[i * 256 + t] = e;
+        if (in) a += e;
+    }
+    a = block_sum(a, red);
+    if (t == 0) sum[(size_t) tok * QHC + h] = a;
+}
+__global__ void __launch_bounds__(128) k_attn5_v(const float* __restrict__ S, const float* __restrict__ sum, const kv192::Row* __restrict__ V,
+                                                const int* __restrict__ list, int p0, float* __restrict__ ao) {
+    __shared__ __align__(16) float xs[16][QHC + 4];
+    __shared__ __align__(16) float ws[16][HD + 4];
+    const int tok = blockIdx.x, t = threadIdx.x, lane = t & 31, w = t >> 5;
+    const int n = p0 + tok + 1, m = n > ITOP ? ITOP : n, ns = (m + 15) / 16;
+    const bool sel = n > ITOP;
+    const float* e = S + ((size_t) tok * QHC) * ITOP;
+    const int* L = list + (size_t) tok * ITOP;
+    const int d0 = lane * 8;   // a thread's Q8_0 loads a step: 8 dimensions of 4 keys' V rows
+    const int xh = t & 7, xk = t >> 3;
+    float x = e[(size_t) xh * ITOP + xk];
+    float acc[8][2] = {};
+    for (int s = 0; s < ns; ++s) {
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int i = s * 16 + w + 4 * j;
+            const int vr = i < m ? (sel ? L[i] : i) : 0;
+            float* q = &ws[w + 4 * j][d0];
+#pragma unroll
+            for (int e8 = 0; e8 < 8; ++e8) q[e8] = kv192::get(V[vr], d0 + e8);
+        }
+        xs[xk][xh] = x;
+        __syncthreads();
+        if (s + 1 < ns) x = e[(size_t) xh * ITOP + (s + 1) * 16 + xk];
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            const float4 q0 = *(const float4*) &xs[k][0], q1 = *(const float4*) &xs[k][4];
+            const float q[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+            const float2 v = *(const float2*) &ws[k][2 * t];
+#pragma unroll
+            for (int h = 0; h < 8; ++h) acc[h][0] = fmaf(q[h], v.x, acc[h][0]), acc[h][1] = fmaf(q[h], v.y, acc[h][1]);
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < 8; ++h) {
+        const float su = sum[(size_t) tok * QHC + h];
+        *(float2*) (ao + ((size_t) tok * QHC + h) * HD + 2 * t) = make_float2(acc[h][0] / su, acc[h][1] / su);
+    }
 }
 
 // ------------------------------------------------------------------ the experts over a chunk: for each used expert u its picks (rows

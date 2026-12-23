@@ -1,6 +1,7 @@
 // Scream-P100-IQ, derived from Megla123 Scream-P100 engine-m5n. See NOTICE.md.
 // Unsloth IQ trunk, both halves resident in VRAM; host exchange only.
 #include "gguf_min.hpp"
+#include "kv192.cuh"
 #include "m5n_kern.cuh"
 #include "q4e_serve.hpp"
 #include "m5n_pf.cuh"
@@ -106,7 +107,8 @@ struct Block {
     // MQA + the indexer
     Mat16 aw, iqb, awo;
     float *iproj = nullptr, *iqn_w = nullptr, *iqn_b = nullptr, *ikn_w = nullptr, *ikn_b = nullptr;
-    __half *K = nullptr, *V = nullptr, *Ki = nullptr;
+    kv192::Row *K = nullptr, *V = nullptr;
+    __half *Ki = nullptr;
     // the dense FFN
     Mat16 fu, fd;
     // MoE
@@ -137,6 +139,7 @@ struct Pf {
     unsigned* tkc=nullptr;   // phase 3 (19 Dec): a chunk's buffers on one card (M5N_CHUNK tokens; 0: no chunked read)
     int TC = 0, nstg = 32, nq = 32;
     cublasHandle_t cb = nullptr;
+    size_t w32_n = 0;        // P.w32's float capacity (IQ_LONG_K=1 stripe opt-in)
     float *emb = nullptr, *st, *xa, *xr, *xf, *mix, *gy, *gc, *go, *gn, *eh, *ay, *ao, *part, *recv[2], *rl, *wsel, *lat, *latp, *latn, *lrecv[2], *sh,
         *ey, *w32, *iq, *iw, *isc;
     int *sel, *list;
@@ -378,8 +381,8 @@ static void load_card(Model& M, int c) {
             b.ikn_w = upf(K, g.t(bn(il, "indexer.k_norm.weight")));
             b.ikn_b = upf(K, g.t(bn(il, "indexer.k_norm.bias")));
             b.awo = up16(K, bf16_rows_cols(g.t(bn(il, "attn_output.weight")), 0, N, (int64_t) QHC * HD * c, QHC * HD), N, QHC * HD);
-            b.K = (__half*) dalloc(K, (size_t) M.ctx * HD * 2);
-            b.V = (__half*) dalloc(K, (size_t) M.ctx * HD * 2);
+            b.K = (kv192::Row*) dalloc(K, (size_t) M.ctx * sizeof(kv192::Row));
+            b.V = (kv192::Row*) dalloc(K, (size_t) M.ctx * sizeof(kv192::Row));
             b.Ki = (__half*) dalloc(K, (size_t) M.ctx * ID * 2);
         }
         if (b.dense || b.moe) {
@@ -465,8 +468,8 @@ static void load_mtp(Model& M, int c) {
     b.ikn_w = upf(K, g.t(bn(il, "indexer.k_norm.weight")));
     b.ikn_b = upf(K, g.t(bn(il, "indexer.k_norm.bias")));
     b.awo = up16(K, bf16_rows_cols(g.t(bn(il, "attn_output.weight")), 0, N, (int64_t) QHC * HD * c, QHC * HD), N, QHC * HD);
-    b.K = (__half*) dalloc(K, (size_t) M.ctx * HD * 2);
-    b.V = (__half*) dalloc(K, (size_t) M.ctx * HD * 2);
+    b.K = (kv192::Row*) dalloc(K, (size_t) M.ctx * sizeof(kv192::Row));
+    b.V = (kv192::Row*) dalloc(K, (size_t) M.ctx * sizeof(kv192::Row));
     b.Ki = (__half*) dalloc(K, (size_t) M.ctx * ID * 2);
     b.ffn_norm = upf(K, g.t(bn(il, "ffn_norm.weight")));
     b.pre_norm = upf(K, g.t(bn(il, "ffn_pre_exp_norm.weight")));
@@ -928,7 +931,7 @@ struct Engine {
     // an attention block's mixer for one token at pos (MQA over the cache, the indexer past ITOP positions)
     void attn_mixer(Card& K, const Block& b, int pos) {
         mv2(K, b.aw, K.xa, K.ay);
-        k_kv_store<<<1, HD, 0, K.st>>>(K.ay + QHC * HD, b.K, b.V, pos);
+        k_kv_store<<<1, HD, 0, K.st>>>(K.ay + QHC * HD, b.K, b.V, pos, M.ctx);
         k_layernorm<<<1, 128, 0, K.st>>>(K.ay + QHC * HD + 2 * HD, b.ikn_w, b.ikn_b, K.ik, ID, M.eps_ln);
         k_idx_store<<<1, ID, 0, K.st>>>(K.ik, b.Ki, pos);
         attn_core(K,b,K.xa,K.ay,K.ao,pos);
@@ -1167,7 +1170,7 @@ struct Engine {
                 mv(K, b.gwo, K.gn, K.part);
             } else {
                 mv(K, b.aw, K.xa, K.ay);
-                k_kv_store<<<1, HD, 0, K.st>>>(K.ay + QHC * HD, b.K, b.V, pos);
+                k_kv_store<<<1, HD, 0, K.st>>>(K.ay + QHC * HD, b.K, b.V, pos, M.ctx);
                 k_layernorm<<<1, 128, 0, K.st>>>(K.ay + QHC * HD + 2 * HD, b.ikn_w, b.ikn_b, K.ik, ID, M.eps_ln);
                 k_idx_store<<<1, ID, 0, K.st>>>(K.ik, b.Ki, pos);
                 const uint8_t* fl = nullptr;
@@ -1227,9 +1230,54 @@ struct Engine {
 
     // ================================================================== phase 3 (19 Dec): the prompt read in chunks (Pf, m5n_pf.cuh)
     // Y[T][rows] (beta 0: =, 1: +=) = X[T][cols] (row stride ldx) . W^T through cuBLAS, W's BF16 rows widened to f32 in P.w32 first
+    // IQ_LONG_K=1 + IQ_W32_STRIPE_MIB (opt-in): weights larger than P.w32_n are expanded and multiplied in row stripes; beta and ldx/ldy per stripe.
     void gemm(Card& K, const Mat16& W, const float* X, int ldx, int T, float* Y, int ldy, float beta = 0.f) {
         Pf& P = K.pf;
         const size_t n = (size_t) W.rows * W.cols;
+        if (P.w32_n && n > P.w32_n) {
+            // IQ_LONG_K=1 (opt-in): W is expanded in row stripes into the bounded
+            // FP32 P.w32; each stripe's SGEMM writes its own rows of Y with the
+            // caller's beta, ldx/ldy and lda=W.cols. FP32 values are unchanged.
+            const size_t cols = (size_t) W.cols, stride = P.w32_n / cols;
+            if (!stride) throw std::runtime_error("m5n: P.w32 holds no row of a dense stripe");
+            if (W.packed_k && W.cols != N) throw std::runtime_error("m5n: packed K stripe needs N columns");
+            if (W.q5 && W.cols % 256) throw std::runtime_error("m5n: Q5 stripe needs whole 256-value blocks");
+            const float one = 1.f;
+            for (int r0 = 0; r0 < W.rows;) {
+                const int nr = (int) std::min<size_t>((size_t) (W.rows - r0), stride);
+                if (W.packed_k) {
+                    const size_t rowbytes = (size_t) (W.cols / 256) * 144;
+                    const int lim[4] = {0, GQ_C, GQ_C + GKK_C, W.rows};
+                    for (int s = 0; s < 3; ++s) {
+                        const int a = std::max(r0, lim[s]), b = std::min(r0 + nr, lim[s + 1]);
+                        if (a >= b) continue;
+                        float* const dst = P.w32 + (size_t) (a - r0) * cols;
+                        const size_t vals = (size_t) (b - a) * cols;
+                        if (s == 1) {
+                            long_k_expand<<<(unsigned) (vals / 256), 256, 0, K.st>>>(
+                                W.packed_k + (size_t) (a - GQ_C) * rowbytes, dst);
+                        } else {
+                            const size_t srcrow = s == 0 ? (size_t) a : (size_t) GQ_C + (size_t) (a - (GQ_C + GKK_C));
+                            k_bf16_f32<<<(unsigned) std::min<size_t>((vals + 255) / 256, 4096), 256, 0, K.st>>>(
+                                W.d + srcrow * cols, vals, dst);
+                        }
+                    }
+                    CK(cudaGetLastError());
+                } else if (W.q5) {
+                    const size_t pitch = (size_t) (W.cols / 256) * 176;
+                    q5expand<<<(unsigned) ((size_t) nr * cols / 256), 256, 0, K.st>>>(
+                        W.q5 + (size_t) r0 * pitch, P.w32);
+                } else {
+                    const size_t vals = (size_t) nr * cols;
+                    k_bf16_f32<<<(unsigned) std::min<size_t>((vals + 255) / 256, 4096), 256, 0, K.st>>>(
+                        W.d + (size_t) r0 * cols, vals, P.w32);
+                }
+                if (cublasSgemm(P.cb, CUBLAS_OP_T, CUBLAS_OP_N, nr, T, W.cols, &one, P.w32, W.cols, X, ldx, &beta, Y + r0, ldy) != CUBLAS_STATUS_SUCCESS)
+                    throw std::runtime_error("m5n: cublasSgemm failed");
+                r0 += nr;
+            }
+            return;
+        }
         if(W.packed_k){
             constexpr size_t q=size_t(GQ_C)*N,k=size_t(GKK_C)*N;
             k_bf16_f32<<<4096,256,0,K.st>>>(W.d,q,P.w32);
@@ -1341,7 +1389,7 @@ struct Engine {
                 gemm(K, b.gwo, P.gn, GZ_C, T, P.part, N);
             } else {
                 gemm(K, b.aw, P.xa, N, T, P.ay, AROWS_C);
-                k_kv_T<<<T, 256, 0, K.st>>>(P.ay, b.K, b.V, b.Ki, b.ikn_w, b.ikn_b, M.eps_ln, p0);
+                k_kv_T<<<T, 256, 0, K.st>>>(P.ay, b.K, b.V, b.Ki, b.ikn_w, b.ikn_b, M.eps_ln, p0, M.ctx);
                 if (p0 + T > ITOP) {   // the indexer for the tokens past ITOP positions
                     float* iqx = P.xf;   // (free until the join below writes the FFN read)
                     k_layernorm_T<<<T, 1024, 0, K.st>>>(P.xa, b.iqn_w, b.iqn_b, iqx, N, M.eps_ln);
@@ -1349,11 +1397,19 @@ struct Engine {
                     gemm_f32(K, b.iproj, IH, N, P.xa, N, T, P.iw, IH);
                     for (int t0 = std::max(0, ITOP - p0); t0 < T; t0 += P.nq) {
                         const int nq = std::min(P.nq, T - t0), nmax = p0 + t0 + nq;
-                        k_idx_score_T3<<<dim3((nmax + IK3 - 1) / IK3, (nq + IQ3 - 1) / IQ3), IK3, 0, K.st>>>(P.iq, P.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, p0, t0, nq, P.isc, M.ctx);
+                        if (idx2 == 3)
+                            k_idx_score_T5<<<dim3((nmax + IK5 - 1) / IK5, (nq + IQ5 - 1) / IQ5), 256, 0, K.st>>>(P.iq, P.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, p0, t0, nq, P.isc, M.ctx);
+                        else
+                            k_idx_score_T3<<<dim3((nmax + IK3 - 1) / IK3, (nq + IQ3 - 1) / IQ3), IK3, 0, K.st>>>(P.iq, P.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, p0, t0, nq, P.isc, M.ctx);
                         k_topk_list_T2<<<nq, 1024, 0, K.st>>>(P.isc, M.ctx, p0, t0, P.list, P.tkc);
                     }
                 }
-                if (attnT == 4)
+                if (attnT == 5) {   // (the scores in P.mix: free while a block's mixer is the attention)
+                    float *const S = P.mix, *const sum = S + (size_t) T * QHC * ITOP;
+                    k_attn5_s<<<dim3(ITOP / A5K, T), 128, 0, K.st>>>(P.ay, b.K, P.list, p0, 1.f / 16.f, S);
+                    k_attn5_e<<<dim3(QHC, T), 256, 0, K.st>>>(S, p0, sum);
+                    k_attn5_v<<<T, 128, 0, K.st>>>(S, sum, b.V, P.list, p0, P.ao);
+                } else if (attnT == 4)
                     k_attn_T4<4><<<dim3(QHC / 4, T), 256, 0, K.st>>>(P.ay, b.K, b.V, P.list, p0, 1.f / 16.f, P.ao);
                 else if (attnT == 2)
                     k_attn_T4<2><<<dim3(QHC / 2, T), 256, 0, K.st>>>(P.ay, b.K, b.V, P.list, p0, 1.f / 16.f, P.ao);
@@ -1600,7 +1656,7 @@ struct Engine {
                 mvT(K, b.gwo, W.gn, GZ_C, T, W.part, N);
             } else {
                 mvT(K, b.aw, W.xa, N, T, W.ay, AROWS_C);
-                k_kv_T<<<T, 256, 0, K.st>>>(W.ay, b.K, b.V, b.Ki, b.ikn_w, b.ikn_b, M.eps_ln, p0);
+                k_kv_T<<<T, 256, 0, K.st>>>(W.ay, b.K, b.V, b.Ki, b.ikn_w, b.ikn_b, M.eps_ln, p0, M.ctx);
                 for(int t=0;t<T;t++)
                     attn_core(K,b,W.xa+size_t(t)*N,W.ay+size_t(t)*AROWS_C,W.ao+size_t(t)*QHC*HD,p0+t);
                 mvT(K, b.awo, W.ao, QHC * HD, T, W.part, N);
@@ -1697,7 +1753,7 @@ struct Engine {
         CK(cudaEventRecord(K.evsel, K.st));
         mvT(K, b.ldown, Mt.mrt, N, T, W.lat, LAT);
         mvT(K, b.aw, Mt.mcur, N, T, W.ay, AROWS_C);
-        k_kv_T<<<T, 256, 0, K.st>>>(W.ay, b.K, b.V, b.Ki, b.ikn_w, b.ikn_b, M.eps_ln, p0);
+        k_kv_T<<<T, 256, 0, K.st>>>(W.ay, b.K, b.V, b.Ki, b.ikn_w, b.ikn_b, M.eps_ln, p0, M.ctx);
         if (p0 + T <= ITOP)
             k_attn_T<<<dim3(QHC, T), 256, 0, K.st>>>(W.ay, b.K, b.V, nullptr, p0, 1.f / 16.f, W.ao);
         else
@@ -1812,12 +1868,29 @@ static void alloc_pf(Model& M, int c, int TC) {
     P.ay = f(T * AROWS_C), P.ao = f(T * QHC * HD), P.part = f(T * N), P.recv[0] = f(T * N), P.recv[1] = f(T * N);
     P.rl = f(T * NE), P.wsel = f(T * TK), P.lat = f(T * LAT), P.latp = f(T * LAT), P.latn = f(T * LAT);
     P.lrecv[0] = f(T * LAT), P.lrecv[1] = f(T * LAT), P.sh = f(T * FDC), P.ey = f(T * TK * LAT);
-    size_t mx = (size_t) VH * 0;
+    size_t mx = (size_t) VH * 0, max_cols = 1;
     for (const Block& b : K.B)
-        for (const Mat16* m : {&b.gw, &b.gwo, &b.aw, &b.iqb, &b.awo, &b.fu, &b.fd, &b.ldown, &b.lup, &b.su, &b.sd, &b.router16})
+        for (const Mat16* m : {&b.gw, &b.gwo, &b.aw, &b.iqb, &b.awo, &b.fu, &b.fd, &b.ldown, &b.lup, &b.su, &b.sd, &b.router16}) {
             mx = std::max(mx, (size_t) m->rows * m->cols);
+            max_cols = std::max(max_cols, (size_t) m->cols);
+        }
     P.tkc=(unsigned*)dalloc(K,size_t(P.nq)*2*TKC*4);
-    P.w32 = f(mx);
+    size_t w32n = mx;
+    const char* long_k=env("IQ_LONG_K");
+    if(long_k && std::string(long_k)=="1"){
+        // IQ_LONG_K=1 (opt-in): bound P.w32 to 16 MiB by default and expand
+        // larger weights in row stripes (gemm). IQ_W32_STRIPE_MIB overrides
+        // the budget; 0 (or a negative value) keeps the old unstripped buffer.
+        size_t mib=0;
+        if(const char* v=env("IQ_W32_STRIPE_MIB")) mib=atoi(v)>0?(size_t)atoi(v):0;
+        if(mib){
+            size_t cap=mib*((size_t)1<<20)/4;
+            cap=std::max(cap,max_cols);
+            w32n=std::min(mx,cap);
+        }
+    }
+    P.w32 = f(w32n);
+    P.w32_n = w32n;
     P.iq = f(T * IH * ID), P.iw = f(T * IH), P.isc = f((size_t) P.nq * M.ctx);
     P.sel = (int*) dalloc(K, T * TK * 4), P.list = (int*) dalloc(K, T * ITOP * 4);
     P.stg = nullptr;
@@ -1850,7 +1923,7 @@ static void alloc_pf(Model& M, int c, int TC) {
 // 900 MiB, the snapshots' room and `slots` when > 0 aside)
 static void load_model(Model& M, int ctx, int slots, int nsnap, int chunk = 0, bool win = false) {
     const double t0 = now_s();
-    if(ctx<1 || ctx>131072)throw std::runtime_error("validated address range: 1..131072");
+    if(ctx<1 || ctx>196608)throw std::runtime_error("experimental Q8 KV range: 1..196608");
     M.ctx = ctx;
     M.nb = (int) M.g.i("nemochonk.block_count") - (int) (M.g.has("nemochonk.nextn_predict_layers")?M.g.i("nemochonk.nextn_predict_layers"):0);
     if ((M.g.has("nemochonk.nextn_predict_layers")?M.g.i("nemochonk.nextn_predict_layers"):0) >= 1 && !(env("M5N_MTP") && std::string(env("M5N_MTP")) == "0")) M.mtp_il = M.nb;
@@ -1941,6 +2014,7 @@ static void engine_env(Engine& E) {
     if (const char* v = env("M5N_MV3")) E.mv3 = atoi(v);
     if (const char* v = env("M5N_ROUTER2")) E.router2 = atoi(v);
     if (const char* v = env("M5N_DN128")) E.pf_dn128 = atoi(v);
+    if (const char* v = env("M5N_IQ_DOWN_COAL")) iq_down_coal = atoi(v) != 0;
     if (const char* v = env("M5N_PREFETCH")) E.prefetch = atoi(v);
     if (const char* v = env("M5N_DEVCACHE")) E.devcache = atoi(v);
     if (const char* v = env("M5N_GRAPHS")) E.graphs = atoi(v);
@@ -1974,9 +2048,36 @@ struct M5nServe : q4e::ServeEngine {
     };
     std::vector<Snap> snaps;
     std::vector<float> hl;
+    // SCREAM_CACHE_OBS=1 (opt-in): cumulative numeric rewind counters on stderr only.
+    // full: held conversation is a strict request prefix; snap_exact: a snapshot at
+    // the matched point; prefix_loss: snapshot before the matched point loses matched
+    // tokens; snap_miss: no snapshot <= matched point; no_prefix: no matched token;
+    // empty: no held conversation. No prompt text, ids, secrets, or extra I/O.
+    bool cache_obs = false;
+    unsigned long long co_rewinds = 0, co_full = 0, co_prefix_loss = 0, co_snap_miss = 0;
+    unsigned long long co_snap_exact = 0, co_no_prefix = 0, co_empty = 0;
+    unsigned long long co_matched = 0, co_kept = 0, co_lost = 0;
+    void observe_rewind(int old_len, int asked, int kept, int best) {
+        ++co_rewinds;
+        co_matched += (unsigned long long) asked;
+        co_kept += (unsigned long long) kept;
+        co_lost += (unsigned long long) (asked > kept ? asked - kept : 0);
+        if (old_len == 0) ++co_empty;
+        else if (asked >= old_len) ++co_full;
+        else if (asked == 0) ++co_no_prefix;
+        else if (best < 0) ++co_snap_miss;
+        else if (kept < asked) ++co_prefix_loss;
+        else ++co_snap_exact;
+        std::fprintf(stderr,
+                     "IQ_CACHE_OBS rewinds=%llu full=%llu prefix_loss=%llu snap_miss=%llu snap_exact=%llu no_prefix=%llu empty=%llu "
+                     "matched_tokens=%llu kept_tokens=%llu lost_tokens=%llu\n",
+                     co_rewinds, co_full, co_prefix_loss, co_snap_miss, co_snap_exact, co_no_prefix, co_empty,
+                     co_matched, co_kept, co_lost);
+    }
     M5nServe(Model& m, Engine& e, int c) : M(m), E(e), ctx(c), hl((size_t) VOCAB) {
         if (const char* v = env("M5N_SNAP_EVERY")) snap_every = std::max(256, atoi(v));
         if (const char* v = env("M5N_CHUNK_MIN")) chunk_min = std::max(1, atoi(v));
+        if (const char* v = env("SCREAM_CACHE_OBS")) cache_obs = std::string(v) == "1";
     }
     int vocab() const override { return VOCAB; }
     int max_context() const override { return ctx; }
@@ -2049,7 +2150,11 @@ struct M5nServe : q4e::ServeEngine {
     int rewind(int p) override {
         last_window=false;window_n=0;
         pending = -1;
-        if (p >= (int) toks.size()) return (int) toks.size();
+        const int old = (int) toks.size();
+        if (p >= old) {
+            if (cache_obs) observe_rewind(old, p, old, -1);
+            return old;
+        }
         int best = -1;
         for (size_t i = 0; i < snaps.size(); ++i)
             if (snaps[i].pos <= p && (best < 0 || snaps[i].pos > snaps[(size_t) best].pos)) best = (int) i;
@@ -2070,6 +2175,7 @@ struct M5nServe : q4e::ServeEngine {
         }
         snaps.erase(std::remove_if(snaps.begin(), snaps.end(), [&](const Snap& s) { return s.pos > kept; }), snaps.end());
         toks.resize((size_t) kept);
+        if (cache_obs) observe_rewind(old, p, kept, best);
         std::fprintf(stderr, "m5n serve: back to position %d (asked %d), %zu snapshots kept\n", kept, p, snaps.size());
         return kept;
     }
@@ -2232,6 +2338,7 @@ int main(int argc, char** argv) {
     if (const char* v = env("M5N_MV3")) E.mv3 = atoi(v);
     if (const char* v = env("M5N_ROUTER2")) E.router2 = atoi(v);
     if (const char* v = env("M5N_DN128")) E.pf_dn128 = atoi(v);
+    if (const char* v = env("M5N_IQ_DOWN_COAL")) iq_down_coal = atoi(v) != 0;
     if (const char* v = env("M5N_PREFETCH")) E.prefetch = atoi(v);
     if (const char* v = env("M5N_DEVCACHE")) E.devcache = atoi(v);
     if (const char* v = env("M5N_GRAPHS")) E.graphs = atoi(v);

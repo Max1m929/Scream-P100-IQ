@@ -1,3 +1,4 @@
+#include "kv192.cuh"
 // m5n_kern.cuh (18 Dec 2026): the kernels of engine-m5n, our own engine for Mistral 5 Nano (NemoChonk-Nano-95B-A7B) on two
 // Tesla P100 (sm_60). Phase 1: correctness first. Every sum in f32 in a fixed order (a warp a matrix row, lanes in order, then a
 // fixed shuffle tree), so a run gives the same bits whatever else runs. The model's math follows llama.cpp's
@@ -269,17 +270,18 @@ __global__ void k_gdp_out(const float* __restrict__ o, const float* __restrict__
 
 // ------------------------------------------------------------------ MQA (no RoPE): one K/V head of 256 kept as f16 (llama.cpp's
 // default cache type); the card's 8 q heads. K, V: [pos][256]
-__global__ void k_kv_store(const float* __restrict__ kv, __half* __restrict__ K, __half* __restrict__ V, int pos) {
+__global__ void k_kv_store(const float* __restrict__ kv, kv192::Row* __restrict__ K, kv192::Row* __restrict__ V, int pos, int ctx) {
+    if (!kv192::valid(pos,ctx) || blockIdx.x >= unsigned(ctx-pos) || blockDim.x != 256) { asm volatile("trap;"); return; }
     const int i = threadIdx.x;
-    K[(size_t) pos * HD + i] = __float2half(kv[i]);
-    V[(size_t) pos * HD + i] = __float2half(kv[HD + i]);
+    kv192::put(K[pos], (kv)[i]);
+    kv192::put(V[pos], (kv)[HD+i]);
 }
 __global__ void k_idx_store(const float* __restrict__ k, __half* __restrict__ Ki, int pos) {
     const int i = threadIdx.x;
     if (i < ID) Ki[(size_t) pos * ID + i] = __float2half(k[i]);
 }
 // one head a block (256 threads = the 256 dims); scores of positions 0..n-1 in sc (global, [8][ctx])
-__global__ void __launch_bounds__(256) k_attn(const float* __restrict__ q, const __half* __restrict__ K, const __half* __restrict__ V,
+__global__ void __launch_bounds__(256) k_attn(const float* __restrict__ q, const kv192::Row* __restrict__ K, const kv192::Row* __restrict__ V,
                                               int n, float* __restrict__ sc, int ctx, float scale, float* __restrict__ out) {
     __shared__ float qs[HD];
     __shared__ float red[32];
@@ -289,10 +291,9 @@ __global__ void __launch_bounds__(256) k_attn(const float* __restrict__ q, const
     float* s = sc + (size_t) h * ctx;
     float mx = -INFINITY;
     for (int p = w; p < n; p += 8) {
-        const __half* k = K + (size_t) p * HD;
         float d = 0.f;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) d = fmaf(qs[lane + 32 * j], __half2float(k[lane + 32 * j]), d);
+        for (int j = 0; j < 8; ++j) d = fmaf(qs[lane + 32 * j], kv192::get(K[p], lane + 32 * j), d);
         d = warp_sum(d) * scale;
         if (lane == 0) s[p] = d;
         mx = fmaxf(mx, d);
@@ -311,7 +312,7 @@ __global__ void __launch_bounds__(256) k_attn(const float* __restrict__ q, const
     sum = block_sum(sum, red);
     __syncthreads();
     float acc = 0.f;
-    for (int p = 0; p < n; ++p) acc = fmaf(s[p], __half2float(V[(size_t) p * HD + t]), acc);
+    for (int p = 0; p < n; ++p) acc = fmaf(s[p], kv192::get(V[p], t), acc);
     out[h * HD + t] = acc / sum;
 }
 
@@ -478,7 +479,7 @@ __global__ void k_topk_ties(const float* __restrict__ score, int n, const TopkSt
 }
 
 // the attention over the flagged positions only (flag == nullptr: all of them)
-__global__ void __launch_bounds__(256) k_attn_f(const float* __restrict__ q, const __half* __restrict__ K, const __half* __restrict__ V,
+__global__ void __launch_bounds__(256) k_attn_f(const float* __restrict__ q, const kv192::Row* __restrict__ K, const kv192::Row* __restrict__ V,
                                                 int n, const uint8_t* __restrict__ flag, float* __restrict__ sc, int ctx, float scale,
                                                 float* __restrict__ out) {
     __shared__ float qs[HD];
@@ -493,10 +494,9 @@ __global__ void __launch_bounds__(256) k_attn_f(const float* __restrict__ q, con
             if (lane == 0) s[p] = -INFINITY;
             continue;
         }
-        const __half* k = K + (size_t) p * HD;
         float d = 0.f;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) d = fmaf(qs[lane + 32 * j], __half2float(k[lane + 32 * j]), d);
+        for (int j = 0; j < 8; ++j) d = fmaf(qs[lane + 32 * j], kv192::get(K[p], lane + 32 * j), d);
         d = warp_sum(d) * scale;
         if (lane == 0) s[p] = d;
         mx = fmaxf(mx, d);
@@ -516,7 +516,7 @@ __global__ void __launch_bounds__(256) k_attn_f(const float* __restrict__ q, con
     float acc = 0.f;
     for (int p = 0; p < n; ++p) {
         const float e = s[p];
-        if (e != 0.f) acc = fmaf(e, __half2float(V[(size_t) p * HD + t]), acc);
+        if (e != 0.f) acc = fmaf(e, kv192::get(V[p], t), acc);
     }
     out[h * HD + t] = acc / sum;
 }
@@ -527,7 +527,7 @@ __global__ void __launch_bounds__(256) k_attn_f(const float* __restrict__ q, con
 // ..., then block_sum), then the weighted sum of V in ascending positions over the nonzero weights only (k_attn_f skipped the
 // zeros: the same chain), their positions listed first and V loaded a batch ahead
 constexpr int AKB = 64;
-__global__ void __launch_bounds__(256) k_attn_sc(const float* __restrict__ q, const __half* __restrict__ K, int n,
+__global__ void __launch_bounds__(256) k_attn_sc(const float* __restrict__ q, const kv192::Row* __restrict__ K, int n,
                                                  const uint8_t* __restrict__ flag, float* __restrict__ sc, int ctx, float scale,
                                                  float* __restrict__ pmax) {
     __shared__ float qs[QHC][HD];
@@ -545,10 +545,9 @@ __global__ void __launch_bounds__(256) k_attn_sc(const float* __restrict__ q, co
             if (lane < QHC) sc[(size_t) lane * ctx + p] = -INFINITY;
             continue;
         }
-        const __half* k = K + (size_t) p * HD;
         float kv[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) kv[j] = __half2float(k[lane + 32 * j]);
+        for (int j = 0; j < 8; ++j) kv[j] = kv192::get(K[p], lane + 32 * j);
 #pragma unroll
         for (int h = 0; h < QHC; ++h) {
             float d = 0.f;
@@ -569,7 +568,7 @@ __global__ void __launch_bounds__(256) k_attn_sc(const float* __restrict__ q, co
         pmax[(size_t) t * gridDim.x + blockIdx.x] = m;
     }
 }
-__global__ void __launch_bounds__(256) k_attn_v(const __half* __restrict__ V, int n, float* __restrict__ sc, int ctx,
+__global__ void __launch_bounds__(256) k_attn_v(const kv192::Row* __restrict__ V, int n, float* __restrict__ sc, int ctx,
                                                 const float* __restrict__ pmax, int nb, float* __restrict__ out) {
     __shared__ float red[32];
     __shared__ int lp[ITOP];
@@ -616,28 +615,27 @@ __global__ void __launch_bounds__(256) k_attn_v(const __half* __restrict__ V, in
     float acc = 0.f;
     if (L <= ITOP) {
         constexpr int U = 16;
-        const __half* vt = V + t;
         float cur[U], nxt[U];
         int i = 0;
         if (L >= U)
 #pragma unroll
-            for (int u = 0; u < U; ++u) cur[u] = __half2float(vt[(size_t) lp[u] * HD]);
+            for (int u = 0; u < U; ++u) cur[u] = kv192::get(V[lp[u]], t);
         for (; i + U <= L; i += U) {
             const bool more = i + 2 * U <= L;
             if (more)
 #pragma unroll
-                for (int u = 0; u < U; ++u) nxt[u] = __half2float(vt[(size_t) lp[i + U + u] * HD]);
+                for (int u = 0; u < U; ++u) nxt[u] = kv192::get(V[lp[i + U + u]], t);
 #pragma unroll
             for (int u = 0; u < U; ++u) acc = fmaf(le[i + u], cur[u], acc);
             if (more)
 #pragma unroll
                 for (int u = 0; u < U; ++u) cur[u] = nxt[u];
         }
-        for (; i < L; ++i) acc = fmaf(le[i], __half2float(vt[(size_t) lp[i] * HD]), acc);
+        for (; i < L; ++i) acc = fmaf(le[i], kv192::get(V[lp[i]], t), acc);
     } else {   // (more than ITOP nonzero weights cannot happen; k_attn_f's loop all the same)
         for (int p = 0; p < n; ++p) {
             const float e = s[p];
-            if (e != 0.f) acc = fmaf(e, __half2float(V[(size_t) p * HD + t]), acc);
+            if (e != 0.f) acc = fmaf(e, kv192::get(V[p], t), acc);
         }
     }
     out[h * HD + t] = acc / sum;
@@ -686,7 +684,7 @@ __global__ void __launch_bounds__(256) k_flag_list(const uint8_t* __restrict__ f
 // k_attn_sc's scores of the listed keys only (a warp a key for all QHC heads, its arithmetic): scl[h][i] for list entry i, each
 // block's largest a head into pmax[h][block]. grid ITOP / AKL
 constexpr int AKL = 16;
-__global__ void __launch_bounds__(256) k_attn_scl(const float* __restrict__ q, const __half* __restrict__ K, const int* __restrict__ list,
+__global__ void __launch_bounds__(256) k_attn_scl(const float* __restrict__ q, const kv192::Row* __restrict__ K, const int* __restrict__ list,
                                                   float* __restrict__ scl, float scale, float* __restrict__ pmax) {
     __shared__ float qs[QHC][HD];
     __shared__ float wm[8][QHC];
@@ -698,10 +696,9 @@ __global__ void __launch_bounds__(256) k_attn_scl(const float* __restrict__ q, c
     for (int h = 0; h < QHC; ++h) mx[h] = -INFINITY;
     for (int kk = w; kk < AKL; kk += 8) {
         const int i = blockIdx.x * AKL + kk, p = list[i];
-        const __half* k = K + (size_t) p * HD;
         float kv[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) kv[j] = __half2float(k[lane + 32 * j]);
+        for (int j = 0; j < 8; ++j) kv[j] = kv192::get(K[p], lane + 32 * j);
 #pragma unroll
         for (int h = 0; h < QHC; ++h) {
             float d = 0.f;
@@ -725,7 +722,7 @@ __global__ void __launch_bounds__(256) k_attn_scl(const float* __restrict__ q, c
 // k_attn_v's output over the list: a block a head; the max over pmax (exact in any order); e = expf(s - max); thread t's sum over
 // the listed positions p with p % 256 == t in ascending order, as k_attn_v's loop over all p (the unlisted ones add +0.f: no change),
 // then block_sum; then the nonzero weights in ascending positions and k_attn_v's V sum. grid QHC
-__global__ void __launch_bounds__(256) k_attn_vl(const __half* __restrict__ V, const int* __restrict__ list, const float* __restrict__ scl,
+__global__ void __launch_bounds__(256) k_attn_vl(const kv192::Row* __restrict__ V, const int* __restrict__ list, const float* __restrict__ scl,
                                                  const float* __restrict__ pmax, int nb, float* __restrict__ out) {
     __shared__ float red[32];
     __shared__ int ls[ITOP], lp[ITOP];
@@ -775,24 +772,23 @@ __global__ void __launch_bounds__(256) k_attn_vl(const __half* __restrict__ V, c
     const int L = base;
     float acc = 0.f;
     constexpr int U = 16;
-    const __half* vt = V + t;
     float cur[U], nxt[U];
     int i = 0;
     if (L >= U)
 #pragma unroll
-        for (int u = 0; u < U; ++u) cur[u] = __half2float(vt[(size_t) lp[u] * HD]);
+        for (int u = 0; u < U; ++u) cur[u] = kv192::get(V[lp[u]], t);
     for (; i + U <= L; i += U) {
         const bool more = i + 2 * U <= L;
         if (more)
 #pragma unroll
-            for (int u = 0; u < U; ++u) nxt[u] = __half2float(vt[(size_t) lp[i + U + u] * HD]);
+            for (int u = 0; u < U; ++u) nxt[u] = kv192::get(V[lp[i + U + u]], t);
 #pragma unroll
         for (int u = 0; u < U; ++u) acc = fmaf(le[i + u], cur[u], acc);
         if (more)
 #pragma unroll
             for (int u = 0; u < U; ++u) cur[u] = nxt[u];
     }
-    for (; i < L; ++i) acc = fmaf(le[i], __half2float(vt[(size_t) lp[i] * HD]), acc);
+    for (; i < L; ++i) acc = fmaf(le[i], kv192::get(V[lp[i]], t), acc);
     out[h * HD + t] = acc / sum;
 }
 // k_attn_vl in two kernels (M5N_ATTNL=2): its V sum read the 2,048 listed V rows in each of the QHC blocks, 16 rows in flight a
@@ -833,24 +829,21 @@ __global__ void __launch_bounds__(256) k_attn_el(const int* __restrict__ list, f
     if (t == 0) sums[h] = sum;
 }
 constexpr int VXT = 256;
-__global__ void __launch_bounds__(256) k_attn_vx(const __half* __restrict__ V, const int* __restrict__ list, const float* __restrict__ es,
+__global__ void __launch_bounds__(256) k_attn_vx(const kv192::Row* __restrict__ V, const int* __restrict__ list, const float* __restrict__ es,
                                                  const float* __restrict__ sums, float* __restrict__ out) {
     __shared__ __align__(16) __half vt[VXT][32];
     __shared__ float et[QHC][VXT];
     const int t = threadIdx.x, lane = t & 31, h = t >> 5, d0 = blockIdx.x * 32;
     float acc = 0.f;
     for (int i0 = 0; i0 < ITOP; i0 += VXT) {
-        uint4 u[VXT * 4 / 256];
-#pragma unroll
-        for (int k = 0; k < VXT * 4 / 256; ++k) {   // row r's 32 dims = 4 x 16 bytes
-            const int x = k * 256 + t, r = x >> 2, q = x & 3;
-            u[k] = *reinterpret_cast<const uint4*>(V + (size_t) list[i0 + r] * HD + d0 + 8 * q);
-        }
         for (int x = t; x < QHC * VXT; x += 256) et[x / VXT][x % VXT] = es[(size_t) (x / VXT) * ITOP + i0 + x % VXT];
 #pragma unroll
-        for (int k = 0; k < VXT * 4 / 256; ++k) {
+        for (int k = 0; k < VXT * 4 / 256; ++k) {   // row r's 32 dims: 8 Q8_0 values each
             const int x = k * 256 + t, r = x >> 2, q = x & 3;
-            *reinterpret_cast<uint4*>(&vt[r][8 * q]) = u[k];
+            const int vrow = list[i0 + r];
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                vt[r][8 * q + j] = __float2half(kv192::get(V[vrow], d0 + 8 * q + j));
         }
         __syncthreads();
         for (int r = 0; r < VXT; ++r) {

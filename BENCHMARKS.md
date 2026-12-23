@@ -1,5 +1,77 @@
 # Benchmark notes
 
+## RC3
+
+Combined = Precision; KV192 = Long. The public launcher stops at 70 °C.
+
+Development-engine measurements on two Tesla P100 PCIe 16 GB cards at **125 W per card** (set and read back), CUDA 12.9, fixed lookup (3), with the same IQ weights as RC2. The monitored guard warns at 70 °C and stops at 73 °C. **RC2** is the reference engine/profile in every comparison below.
+
+### Precision against the reference
+
+- **Combined engine (RC3):** 128 prompt and 64 decode logit rows (192 MiB) and 64 generated token IDs were byte-identical to RC2. All checks passed.
+- **KV192 (K/V in Q8_0, Ki in FP16, context up to 196,608):** at 4,103 input tokens, the 131,072 and 196,608 contexts produced byte-identical prompt and decode rows and IDs. Against RC2, both matched **127/127 labeled top-1** positions (mean KL 0.00037374, worst 0.00970588, delta NLL 0.00670733).
+- The host-side KV codec matched the reference model on **227/227 rows** bit-for-bit for encode and decode; all eight CPU test groups passed.
+
+These checks compare implementations on single fixtures. They do not establish quantization quality against FP16 weights or general model quality.
+
+### Single-run screens (125 W per card, lookup 3)
+
+Combined engine against RC2, one A/B pair:
+
+| Measurement | RC2 | Combined |
+|---|---:|---:|
+| Prefill tok/s, 4,030 fresh tokens | 380.83 | 399.32 |
+| Prefill tok/s, 16,413 fresh tokens | 372.15 | 390.44 |
+| Logic decode tok/s | 50.88 | 51.94 |
+| Agent elapsed, s | 9.12 | 8.91 |
+| Editing elapsed, s | 7.29 | 7.15 |
+
+Peak 60 °C; all checks passed.
+
+KV192 sequential screen:
+
+| Arm | Prefill tok/s (4,030 / 16,413 fresh) | Logic decode tok/s (tokens) | Agent / editing, s | Free MiB (reported) | Peak °C |
+|---|---:|---:|---:|---:|---:|
+| RC2 | 376.73 / 367.18 | 50.62 (1,583) | 9.23 / 7.34 | 320 | 53 |
+| Q8, 128k | 386.48 / 376.67 | 50.68 (1,614) | 9.13 / 9.39 | 800 | 57 |
+| Q8, 192k | 384.60 / 374.38 | 50.60 (1,614) | 9.13 / 9.43 | 374 | 59 |
+
+Read, logic, tool-name and file checks passed. Editing latency regressed for Q8 in this screen.
+
+### Guarded long tests: 128k and 192k
+
+125 W per card, lookup 3. One run per arm.
+
+| Profile | Fresh tokens | Prefill tok/s | First reply tokens / decode tok/s | Final cached | Wall s | Peak °C |
+|---|---:|---:|---:|---:|---:|---:|
+| RC2 131072 | 128,331 | 328.65 | 355 / 53.51 | 129,048 | 406.03 | 64/64 |
+| Q8 131072 | 128,331 | 338.06 | 303 / 55.58 | 129,091 | 395.51 | 64/65 |
+| Q8 196608 | 192,474 | 327.78 | 326 / 52.38 | 193,251 | 604.50 | 64/65 |
+
+All three started with cache_n = 0 and returned the exact early, middle and late facts; the tool update was verified by file readback, followed by the exact final reply. The fixture used 551 / 551 / 827 synthetic modules. The 192k run read 192,474 fresh tokens, **not** a full 196,608-token context; follow-up first delta on that run was 0.637–0.703 s. Output lengths differ; one invalidated harness attempt is excluded.
+
+### 64k prompt with equal output budget
+
+Identical 276-module prompt, 64,406 fresh tokens, 2,048-token output budget, one paired run; both exact recall and file readback passed, peak 63/64 °C.
+
+| Profile | Prefill tok/s | Decode tok/s (generated tokens) | Final cached | Elapsed s |
+|---|---:|---:|---:|---:|
+| RC2 128k | 338.59 | 55.86 (620) | 65,353 | 208.51 |
+| Q8 192k | 348.76 | 55.70 (500) | 65,208 | 200.42 |
+
+Elapsed time was 3.88% lower for Q8 in this single pair; generated lengths differ. An earlier RC2 trial that stopped at the 384-token cap with no visible answer is excluded.
+
+### Soak
+
+KV192 soak at 125 W per card: the vision check passed; 1,807.33 s after vision, **70/70** checks had passed (24 logic, 23 SQL, 23 read), with peaks of **65/66 °C**. The event log shows three observe events and no warning or safety stop.
+
+### Limits
+
+- All figures are development-engine measurements on synthetic fixtures, not independent tests of the public archive or general-purpose quality.
+- Parity checks cover one fixture each; long and 64k results are single runs per arm with differing output lengths.
+- Repeated synthetic structure makes these retrieval and edit results workload-specific; they do not predict arbitrary 196k prompts.
+- Q8 parity against RC2 compares two implementations; it does not measure the quality delta versus FP16 or other quantizations.
+
 ## RC2 Long
 
 22 December 2026 · Dell T5820, 32 GiB host RAM, two Tesla P100 PCIe 16 GB at 125 W each. These are **development engine** measurements with a private serving wrapper, not independent tests of the downloadable source archive. Same IQ weights, 131,072 configured context, host exchange. The public launcher retains its 70 °C cutoff; the monitored development service used a 73 °C cutoff.

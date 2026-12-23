@@ -23,7 +23,7 @@ def cards(ids,starting):
     if len(seen)!=2 or seen!=set(ids.split(',')):raise RuntimeError('expected two distinct P100 UUIDs')
 def main():
     ap=argparse.ArgumentParser()
-    ap.add_argument('profile',choices=['fast','long'])
+    ap.add_argument('profile',choices=['fast','precision','long'])
     ap.add_argument('model',type=Path)
     ap.add_argument('--mmproj',type=Path)
     ap.add_argument('--port',type=int,default=8099)
@@ -37,9 +37,9 @@ def main():
     if len(os.environ.get('IQ_API_KEY',''))<24:ap.error('export a random IQ_API_KEY with at least 24 characters')
     os.umask(0o077)
     env={k:v for k,v in os.environ.items() if not k.startswith(('M5N_','Q4E_','IQ_'))}
-    long=a.profile=='long'
-    env.update(IQ_API_KEY=os.environ['IQ_API_KEY'],IQ_LONG_K=str(int(long)),M5N_MTP='0',M5N_SNAPS='2',M5N_CHUNK='512',M5N_XCHG='host',M5N_TEMP='0',M5N_EFFORT='high',OPENBLAS_NUM_THREADS='1')
-    args=[sys.executable,'-Bu',str(ROOT/'engine-m5n/serve/m5n_server.py'),'--host','127.0.0.1','--port',str(a.port),'--model',str(a.model.resolve()),'--alias','scream-iq','--engine',str(ROOT/'build'/('m5n-'+a.profile)),'--tok',str(ROOT/'build/m5n_tok'),'--no-webui','-c',str(131072 if long else 65536)]
+    lookup=a.profile!='fast'
+    env.update(IQ_API_KEY=os.environ['IQ_API_KEY'],IQ_LONG_K=str(int(lookup)),M5N_IQ_DOWN_COAL=str(int(lookup)),IQ_W32_STRIPE_MIB='0',IQ_SUFFIX='1',IQ_ARM='suffix',Q4E_LOOKUP_ADAPT='0',M5N_MTP='0',M5N_SNAPS='2',M5N_CHUNK='512',M5N_XCHG='host',M5N_TEMP='0',M5N_EFFORT='high',OPENBLAS_NUM_THREADS='1')
+    args=[sys.executable,'-Bu',str(ROOT/'engine-m5n/serve/m5n_server.py'),'--host','127.0.0.1','--port',str(a.port),'--model',str(a.model.resolve()),'--alias','scream-iq','--engine',str(ROOT/'build'/('m5n-'+a.profile)),'--tok',str(ROOT/'build/m5n_tok'),'--no-webui','-c',str({'long':196608,'precision':131072,'fast':65536}[a.profile])]
     if a.mmproj:args+=['--mmproj',str(a.mmproj.resolve()),'--vis-threads','4','--vis-max-tokens','512']
     cards(ids,True)
     with tempfile.TemporaryDirectory() as tmp:
