@@ -51,7 +51,71 @@ Results for both comparisons, byte-identical:
 
 Total compared: 50,331,648 FP32 logits plus 64 token IDs. Peak temperatures 42/44 C. Production RC3 Long was restored and verified after both windows (196608 context, native vision, 125 W per card, NRestarts=0).
 
-## Remaining work
+## Low / High / reasoning-budget benchmark (23 December 2026)
 
-- Run Low/High/reasoning-budget quality and latency benchmarks on real agent/coding/tool tasks with fixed seeds and adequate output budgets; do not claim general quality from the synthetic fixtures.
-- Decide the recommended RC4 profile/budget and finish release documentation; production switch is separate and not performed.
+### Setup
+
+- Integrated branch server and binary: m5n_server.py from branch fb209ae and m5n-rc4branch (sha256 2d412cb76a5ef6a15edbc93eb35756f6c423adabda18ce0a2b131f444e5b0f7b), context 196608, two P100 at 125 W under the 70 C warning / 73 C cutoff guard.
+- Fixed tasks (6 request groups, 18 requests total), temperature 0, seed 71, max_tokens 3072, one run per arm:
+  - py_trace: Python list/alias trace, exact JSON comparison
+  - sql_query: SQLite query, executed against 20 in-memory test datasets
+  - merge_intervals: generated Python function executed against 5 assertions in an isolated subprocess
+  - tool_shipping: choose update_shipping vs cancel_order and supply exact arguments
+  - long_read: 240-line synthetic project archive (7719 rendered prompt tokens), exact release code
+  - long_followup: same conversation with historical reasoning replayed, exact build id
+- Arms:
+  - low: reasoning_effort=low, no budget
+  - high: reasoning_effort=high, no budget
+  - budget128: reasoning_effort=high, reasoning_budget=128
+
+### Results
+
+| Arm | Correct | Total wall s | Completion tokens | Reasoning | Answer | Tool | Control |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| low | 6/6 | 55.91 | 1918 | 1482 | 388 | 36 | 12 |
+| high | 6/6 | 102.33 | 4346 | 3913 | 385 | 36 | 12 |
+| budget128 | 5/6 | 40.11 | 982 | 534 | 403 | 36 | 9 |
+
+Per-task wall seconds (low / high / budget128):
+
+| Task | low | high | budget128 |
+|---|---:|---:|---:|
+| py_trace | 8.28 | 26.38 | 4.06 (wrong answer) |
+| sql_query | 18.84 | 44.92 | 6.69 |
+| merge_intervals | 5.32 | 5.63 | 3.85 |
+| tool_shipping | 1.55 | 1.96 | 1.96 |
+| long_read | 21.19 | 22.04 | 22.15 |
+| long_followup | 0.74 | 1.41 | 1.41 |
+
+Observations:
+- Low matched High on all six tasks while using 45.4 % less total wall time and 55.9 % fewer completion tokens in this suite. Most of the difference came from py_trace and sql_query, where High generated 1293 vs 345 and 2246 vs 854 reasoning tokens.
+- Budget128 was fastest but produced a wrong py_trace answer: it returned x/y/z as [[1,3,6],[2,4]], [[1,3],[2,4],[5]], [[1,3],[2,4],[5]] instead of the reference with x [[1,3,6],[2]], y/z [[1,3,6],[2,4],[5]]. Quality dropped from 6/6 to 5/6; 128 is not a safe default on this evidence.
+- Tool calls were correct in all three arms (update_shipping with ORD-1042, DHL, 00340434161094042557). The initial benchmark grader required finish stop and marked tool_calls false; the stored results were regraded accepting finish tool_calls. All three tool results are correct.
+- The budget arm used 130-131 reasoning tokens (including the THINK marker) against budget 128: about one to two text tokens over the cap before STOP took effect.
+
+### Cache behavior
+
+- long_read first request: 7719 fresh prompt tokens, no cache. long_followup immediately after: prompt_n=20, cache_n=7757 (low) or 7777 (high/budget), restored=7757/7777, fallback=false, wall 0.74/1.41/1.40 s. This confirms historical reasoning replay preserves the prefix and continuation is cheap when the held conversation is already a strict prefix (snapshot_pos=-1 because no rewind was needed).
+- Short unrelated tasks mostly reported fallback=true with restored=0: their matched prefix was smaller than the held conversation and no snapshot existed at or before the match. This confirms that short prompts can pay a full re-read even when they share some tokens.
+- Budget arm py_trace used two phases and showed restored=222 for the continuation (the generated prefix was reused).
+
+### Limits
+
+- Small fixed synthetic suite, one deterministic run per arm, seed 71, temperature 0; not an independent benchmark and not evidence of general quality.
+- One budget value (128), no multiple seeds; results cannot be generalized to Harbor or arbitrary coding work.
+- The build-server cleanup race caused the automatic restore guard to check before VRAM was released; the restore script now waits for >14500 MiB free, and production was restored manually and verified (196608, native_vision, 125 W, idle, NRestarts=0). No production configuration was changed.
+
+### Recommendations for Harness .29.5
+
+- Default reasoning_effort=low for routine coding, data extraction, retrieval and standard tool calls. Low preserved 6/6 here and saved about 45 % wall time versus High.
+- Use high (or max) deliberately for difficult reasoning tasks and when Low returns an incorrect result; do not switch effort mid-conversation, because the early template prefix change can invalidate the cache.
+- Replay historical reasoning_content as before for prefix cache reuse; do not strip it blindly.
+- Treat reasoning_budget as opt-in/experimental in this version. Avoid budget128 as a default; if used, validate on the task class and retry with Low/High on failure. A later benchmark should compare 256/512 budgets.
+- Use usage.completion_tokens_details and timings.token_ms/cache to monitor actual reasoning, answer, tool and cache costs.
+
+### Recommended RC4 release configuration
+
+- RC4 Long 192k Q8 profile, host exchange, lookup 3, M5N_SNAPS=2, M5N_CHUNK=512, 125 W per card, 70 C warning / 73 C cutoff.
+- Enable telemetry with IQ_RC4_DIAG=1 and M5N_CACHE_META=1; keep engine default effort high for backward compatibility and have Harness request low explicitly.
+- Keep reasoning_budget opt-in (not a default) until broader task and seed coverage, including vision requests where budget is currently rejected.
+
