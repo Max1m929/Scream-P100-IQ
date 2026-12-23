@@ -6,7 +6,7 @@
 //          [--conversation-cache-mib M] [--batch 1]
 //
 // In: GEN <max_new> [key=value ...] <ids csv>; STOP (the latest request ends at its next chunk or window); QUIT.
-// Out: INFO ..., READY <max_ctx> stop at start; for a request RESUME <reused>, PP <read> <total> <ms> <tok/s> while the
+// Out: INFO ..., READY <max_ctx> stop at start; for a request RESUME <reused> [<matched> <snapshot_pos> <snapshots_left> <held> <fallback>], PP <read> <total> <ms> <tok/s> while the
 // prompt is read, T <id> per token, then DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish>
 // <drafts_accepted> <drafts_offered> <reused>, or ERR <why> (a request the engine refused; after a failure inside the
 // engine ERR and the process ends, the server starts it again).
@@ -56,6 +56,13 @@ public:
     // keep at most the first p positions. The recurrent states (GDN, conv, PLE's history) go back only to a copy the engine
     // kept, or to 0: the answer is where the conversation is now, 0 <= kept <= p, and tokens() has that many
     virtual int rewind(int p) = 0;
+    // RC4 cache diagnostics for the most recent rewind (defaults: unknown/zero for other engines)
+    struct RewindInfo {
+        int held = 0, matched = 0, kept = 0;
+        int snapshot_pos = -1, snapshots_left = 0;
+        bool fallback = false;
+    };
+    virtual RewindInfo last_rewind() const { return {}; }
     // read ids[0 .. n) at positions tokens().size() .. in chunks of the engine's choice; after each chunk
     // chunk_done(read so far, of n) and false stops the read there (the part read stays). Returns the greedy next token
     // after the last id (logits(0) its row), -1 when stopped

@@ -60,6 +60,7 @@ A, _unknown = ap.parse_known_args()
 import hmac
 KEY = os.environ.pop("IQ_API_KEY", "")
 if A.host!="127.0.0.1" or len(KEY)<24:ap.error("use run.py with IQ_API_KEY")
+DIAG = os.environ.get("IQ_RC4_DIAG", "1") != "0"   # RC4 diagnostics; off reproduces the RC3 response/command path
 
 
 import gguf  # noqa: E402  (llama.cpp's gguf-py, in the venv that runs this)
@@ -154,6 +155,22 @@ def clean_messages(messages):
                 m["tool_calls"] = calls
         out.append(m)
     return out
+
+
+def reasoning_budget_of(body, mx):
+    """Optional RC4 thinking budget: int >= 0 and < max_tokens (the remainder is the answer reserve)."""
+    v = body.get("reasoning_budget")
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        raise ValueError("invalid reasoning_budget")
+    try:
+        v = int(v)
+    except (TypeError, ValueError):
+        raise ValueError("invalid reasoning_budget")
+    if v < 0 or v >= mx:
+        raise ValueError("reasoning_budget must be >= 0 and smaller than max_tokens")
+    return v
 
 
 def effort_of(body):
@@ -395,12 +412,40 @@ def gen_line(ids, mx, body, emb=None, keys=None):
 
 # ------------------------------------------------------------------ the reply: reasoning, content, tool calls
 class Parts:
-    def __init__(self):
+    def __init__(self, diag=True):
+        self.diag = diag
         self.mode = "c"          # c content, r reasoning, name / id / args inside a [TOOL_CALLS]
         self.dec = codecs.getincrementaldecoder("utf-8")("replace")
         self.name, self.args = [], []
         self.calls = 0
         self.content_started = False
+        # RC4 exact token accounting. Categories are mutually exclusive and sum to generated tokens.
+        self.telemetry = {"reasoning": 0, "answer": 0, "tool": 0, "control": 0}
+        self.reasoning_tokens = 0   # generated reasoning *text* tokens (T_THINK marker excluded)
+
+    def _count(self, tok):
+        if not self.diag:
+            return
+        if tok == T_THINK:
+            self.telemetry["reasoning"] += 1
+        elif tok in (T_THINK_END, EOS):
+            self.telemetry["control"] += 1
+        elif tok in (T_TOOL_CALLS, T_ARGS, T_CALL_ID):
+            self.telemetry["tool"] += 1
+        elif self.mode == "r":
+            self.telemetry["reasoning"] += 1
+            self.reasoning_tokens += 1
+        elif self.mode in ("name", "id", "args"):
+            self.telemetry["tool"] += 1
+        else:
+            self.telemetry["answer"] += 1
+
+    def force_think_end(self):
+        """Close reasoning without counting a generated token: the continuation injects [/THINK]."""
+        out = []
+        self._flush(out)
+        self.mode = "c"
+        return out
 
     def _flush(self, out):
         t = self.dec.decode(b"", final=True)
@@ -439,6 +484,7 @@ class Parts:
 
     def feed(self, tok):
         out = []
+        self._count(tok)
         if tok in CONTROL:
             self._flush(out)
             if tok == T_THINK:
@@ -643,6 +689,14 @@ class H(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             return self._send(400, {"error": {"message": "invalid max_tokens"}})
         mx = max(1, min(mx or A.ctx, room))
+        try:
+            budget = reasoning_budget_of(body, mx)
+        except ValueError as ex:
+            return self._send(400, {"error": {"message": str(ex)}})
+        if budget is not None and not DIAG:
+            return self._send(400, {"error": {"message": "reasoning_budget requires IQ_RC4_DIAG=1"}})
+        if budget is not None and emb:
+            return self._send(400, {"error": {"message": "reasoning_budget is not supported with images in this prototype"}})
         cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(t0)
         stream = ChatStream(self, cid, created) if body.get("stream") else None
 
@@ -667,56 +721,135 @@ class H(BaseHTTPRequestHandler):
                 acquired = LOCK.acquire(timeout=1)
             STATE.update(busy=True, n_total=len(ids), n_cache=0, n_done=0, n_decoded=0, t_start=time.time())
             STATE["requests"] += 1
-            ENGINE.send(gen_line(ids, mx, body, emb, keys))
-            pp = Parts()
+            pp = Parts(DIAG)
             think, content, calls = [], [], []
             out = []
             stopped = False
-            while done is None:
-                line = ENGINE.line(1.0)
-                if line is None:
+            phases = []
+            phase_ids = ids
+            # Bound the first phase so an in-flight draft window cannot consume the answer reserve.
+            phase_max = min(mx, budget + 32) if budget is not None else mx
+            phase_i = 0
+            generated_total = 0
+            prompt_ms_total = 0.0
+            decode_ms_total = 0.0
+            first_reused = None
+            cache_first = []
+            forced_think_end = 0
+            budget_used = False
+            t_engine = time.monotonic()
+            t_first_token = t_first_reasoning = t_first_visible = t_reasoning_end = None
+            final_fin = "stop"
+
+            def cache_line(p):
+                d = {"restored": int(p[1])}
+                if len(p) >= 7:
                     try:
-                        service()
-                    except ClientDisconnected:
-                        if not stopped:
-                            ENGINE.send("STOP")
-                            stopped = True
-                        if not stream:
-                            raise
-                    continue
-                if line.startswith("T "):
-                    tok = int(line[2:])
-                    out.append(tok)
-                    STATE["n_decoded"] = len(out)
-                    for kind, val in pp.feed(tok):
+                        d.update(matched=int(p[2]), snapshot_pos=int(p[3]), snapshots_left=int(p[4]),
+                                 held=int(p[5]), fallback=p[6] == "1")
+                    except ValueError:
+                        pass
+                return d
+
+            while True:
+                ENGINE.send(gen_line(phase_ids, phase_max, body, emb, keys))
+                done = None
+                stop_for_budget = False
+                while done is None:
+                    line = ENGINE.line(1.0)
+                    if line is None:
+                        try:
+                            service()
+                        except ClientDisconnected:
+                            if not stopped:
+                                ENGINE.send("STOP")
+                                stopped = True
+                            if not stream:
+                                raise
+                        continue
+                    if line.startswith("T "):
+                        tok = int(line[2:])
+                        now = time.monotonic()
+                        if t_first_token is None:
+                            t_first_token = now
+                        mode_before = pp.mode
+                        out.append(tok)
+                        STATE["n_decoded"] = generated_total + len(out) - forced_think_end
+                        if t_first_reasoning is None and (tok == T_THINK or (mode_before == "r" and tok not in CONTROL)):
+                            t_first_reasoning = now
+                        if tok == T_THINK_END:
+                            t_reasoning_end = now
+                        for kind, val in pp.feed(tok):
+                            if t_first_visible is None and kind in ("c", "tool"):
+                                t_first_visible = now
+                            if stream and not stopped:
+                                try:
+                                    stream.part(kind, val)
+                                except ClientDisconnected:
+                                    ENGINE.send("STOP")
+                                    stopped = True
+                            if kind == "tool":
+                                calls.append(val)
+                            else:
+                                (think if kind == "r" else content).append(val)
+                        if budget is not None and not budget_used and pp.mode == "r" and pp.reasoning_tokens >= budget:
+                            budget_used = True
+                            if not stopped:
+                                ENGINE.send("STOP")
+                                stop_for_budget = True
+                    elif line.startswith("RESUME "):
+                        p = line.split()
+                        STATE["n_cache"] = int(p[1])
+                        if first_reused is None:
+                            first_reused = int(p[1])
+                        cache_first.append(cache_line(p))
+                    elif line.startswith("PP "):
+                        p = line.split()
+                        STATE["n_done"] = int(p[1]) - STATE["n_cache"]
                         if stream and not stopped:
                             try:
-                                stream.part(kind, val)
+                                stream.keepalive()
                             except ClientDisconnected:
                                 ENGINE.send("STOP")
                                 stopped = True
-                        if kind == "tool":
-                            calls.append(val)
-                        else:
-                            (think if kind == "r" else content).append(val)
-                elif line.startswith("RESUME "):
-                    STATE["n_cache"] = int(line.split()[1])
-                elif line.startswith("PP "):
-                    p = line.split()
-                    STATE["n_done"] = int(p[1]) - STATE["n_cache"]
-                    if stream and not stopped:
-                        try:
-                            stream.keepalive()
-                        except ClientDisconnected:
+                        elif not stopped and self._gone(False):
                             ENGINE.send("STOP")
                             stopped = True
-                    elif not stopped and self._gone(False):
-                        ENGINE.send("STOP")
-                        stopped = True
-                elif line.startswith("DONE "):
-                    done = line.split()
-                elif line.startswith("ERR "):
-                    raise RuntimeError("engine: " + line[4:])
+                    elif line.startswith("DONE "):
+                        done = line.split()
+                    elif line.startswith("ERR "):
+                        raise RuntimeError("engine: " + line[4:])
+                d = done
+                n_p, pms, dms, fin_p, reused_p = int(d[1]), float(d[3]), float(d[4]), d[5], int(d[8])
+                generated_total += n_p
+                prompt_ms_total += pms
+                decode_ms_total += dms
+                phases.append({"n": n_p, "prompt_n": len(phase_ids) - reused_p, "cache_n": reused_p,
+                               "prompt_ms": pms, "decode_ms": dms, "finish": fin_p})
+                final_fin = fin_p
+                if first_reused is None:
+                    first_reused = reused_p
+                if (stop_for_budget or (budget is not None and phase_i == 0 and pp.mode == "r" and generated_total >= budget)) and phase_i == 0 and generated_total < mx and not stopped:
+                    if pp.mode == "r":
+                        for kind, val in pp.force_think_end():
+                            if stream and not stopped:
+                                try:
+                                    stream.part(kind, val)
+                                except ClientDisconnected:
+                                    ENGINE.send("STOP")
+                                    stopped = True
+                            if kind == "tool":
+                                calls.append(val)
+                            else:
+                                (think if kind == "r" else content).append(val)
+                        out.append(T_THINK_END)
+                        forced_think_end += 1
+                        t_reasoning_end = time.monotonic()
+                    phase_ids = list(ids) + out
+                    phase_max = mx - generated_total
+                    phase_i += 1
+                    continue
+                break
             for kind, val in pp.finish():
                 if stream and not stopped:
                     stream.part(kind, val)
@@ -727,14 +860,26 @@ class H(BaseHTTPRequestHandler):
             if stopped:
                 raise ClientDisconnected
             # DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> <acc> <off> <reused>
-            n, prompt_ms, decode_ms, fin, reused = int(done[1]), float(done[3]), float(done[4]), done[5], int(done[8])
+            n, prompt_ms, decode_ms, fin = generated_total, prompt_ms_total, decode_ms_total, final_fin
+            reused = first_reused or 0
             finish = "tool_calls" if calls else ("stop" if fin == "stop" else "length" if fin == "length" else "stop")
             read = len(ids) - reused
+
+            def elapsed(x):
+                return round((x - t_engine) * 1000.0, 3) if x is not None else None
+
+            counts = dict(pp.telemetry)
             timings = {"prompt_n": read, "cache_n": reused, "prompt_ms": prompt_ms, "prompt_per_second": read / max(prompt_ms / 1000, 1e-9),
                        "predicted_n": n, "predicted_ms": decode_ms, "predicted_per_second": n / max(decode_ms / 1000, 1e-9),
                        "draft_n": 0, "draft_n_accepted": 0}
             usage = {"prompt_tokens": len(ids), "completion_tokens": n, "total_tokens": len(ids) + n,
                      "prompt_tokens_details": {"cached_tokens": reused}}
+            if DIAG:
+                timings.update({"phases": phases, "tokens": counts,
+                                "token_ms": {"first_token": elapsed(t_first_token), "first_reasoning": elapsed(t_first_reasoning),
+                                             "first_visible": elapsed(t_first_visible), "reasoning_end": elapsed(t_reasoning_end)},
+                                "reasoning_budget": budget, "forced_think_end": forced_think_end, "cache": cache_first})
+                usage["completion_tokens_details"] = counts
             TOTALS["prompt_tokens"] += read
             TOTALS["prompt_seconds"] += prompt_ms / 1000
             TOTALS["cached_tokens"] += reused

@@ -652,6 +652,8 @@ Finish generate(ServeEngine& e, int first, const GenRequest& r, const DraftHook&
 
 int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) {
     Output o{out, {}};
+    // RC4: extended RESUME fields are opt-in; off keeps the RC3 wire format exactly.
+    static const bool cache_meta = [] { const char* v = std::getenv("M5N_CACHE_META"); return v && std::string(v) == "1"; }();
     auto inp = std::make_shared<Input>();   // the reader may outlive serve() (it waits on stdin)
     std::thread([inp, &in] { inp->run(in); }).detach();
     const DraftHook drafts = default_drafts(e, a);
@@ -1121,7 +1123,13 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
             if (kept < 0 || kept > (int) same || (int) e.tokens().size() != kept)
                 throw std::runtime_error("the engine's rewind(" + std::to_string(same) + ") answered " + std::to_string(kept) + " and holds " +
                                          std::to_string(e.tokens().size()) + " tokens");
-            o.say("RESUME " + std::to_string(kept));
+            if (cache_meta) {
+                const auto ri = e.last_rewind();
+                o.say("RESUME " + std::to_string(kept) + " " + std::to_string(same) + " " + std::to_string(ri.snapshot_pos) + " " +
+                      std::to_string(ri.snapshots_left) + " " + std::to_string(ri.held) + " " + (ri.fallback ? "1" : "0"));
+            } else {
+                o.say("RESUME " + std::to_string(kept));
+            }
             const int total = (int) r.ids.size();
             int read = 0;
             auto last_pp = Clock::now() - std::chrono::hours(1);

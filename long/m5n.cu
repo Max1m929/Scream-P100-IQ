@@ -2147,11 +2147,16 @@ struct M5nServe : q4e::ServeEngine {
         copy_states(buf, true);
         snaps.push_back(Snap{pos, buf});
     }
+    RewindInfo ri;
+    RewindInfo last_rewind() const override { return ri; }
     int rewind(int p) override {
+        ri = RewindInfo{};
         last_window=false;window_n=0;
         pending = -1;
         const int old = (int) toks.size();
+        ri.held = old; ri.matched = p;
         if (p >= old) {
+            ri.kept = old; ri.snapshots_left = (int)snaps.size();
             if (cache_obs) observe_rewind(old, p, old, -1);
             return old;
         }
@@ -2161,8 +2166,10 @@ struct M5nServe : q4e::ServeEngine {
         int kept = 0;
         if (best >= 0) {
             kept = snaps[(size_t) best].pos;
+            ri.snapshot_pos = kept;
             copy_states(snaps[(size_t) best].buf, false);
         } else {
+            ri.fallback = p > 0;
             for (int c = 0; c < NC; ++c) {
                 CK(cudaSetDevice(c));
                 for (auto& b : M.cards[c].B)
@@ -2175,6 +2182,7 @@ struct M5nServe : q4e::ServeEngine {
         }
         snaps.erase(std::remove_if(snaps.begin(), snaps.end(), [&](const Snap& s) { return s.pos > kept; }), snaps.end());
         toks.resize((size_t) kept);
+        ri.kept = kept; ri.snapshots_left = (int)snaps.size();
         if (cache_obs) observe_rewind(old, p, kept, best);
         std::fprintf(stderr, "m5n serve: back to position %d (asked %d), %zu snapshots kept\n", kept, p, snaps.size());
         return kept;
