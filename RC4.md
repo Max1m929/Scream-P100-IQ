@@ -119,3 +119,30 @@ Observations:
 - Enable telemetry with IQ_RC4_DIAG=1 and M5N_CACHE_META=1; keep engine default effort high for backward compatibility and have Harness request low explicitly.
 - Keep reasoning_budget opt-in (not a default) until broader task and seed coverage, including vision requests where budget is currently rejected.
 
+## Repository benchmark with two seeds and budgets 256/512 (23 December 2026)
+
+Setup: actual public repository files at commit 30ea538 (README.md, BENCHMARKS.md, run.py, build.sh, tests/test_launcher.py), 5 request groups per seed (repo_config, repo_fix with an injected run.py lookup bug, repo_tool with read_file/write_file, long_read over a 26324-char/7671-token actual-file archive, long_followup in the same conversation with historical reasoning replayed). Integrated branch server and m5n-rc4branch (sha256 2d412cb7...). Temperature 0.2, top_p 0.95, max_tokens 3072, seeds 71 and 117, 4 arms, 40 requests total, one run per arm/seed/task.
+
+| Arm | Correct | Total wall s | Completion | Reasoning | Answer | Tool | Control |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| low | 10/10 | 69.52 | 776 | 653 | 75 | 28 | 20 |
+| high | 10/10 | 133.68 | 4070 | 3948 | 74 | 28 | 20 |
+| budget256 | 10/10 | 83.71 | 1481 | 1363 | 74 | 28 | 16 |
+| budget512 | 10/10 | 98.67 | 2270 | 2150 | 74 | 28 | 18 |
+
+- Low was 48.0 % faster than High and used 80.9 % fewer completion tokens, with all 10/10 checks passing across both seeds.
+- Budget256 was 37.4 % faster than High (63.6 % fewer completion tokens) and also scored 10/10.
+- Budget512 was 26.2 % faster than High (44.2 % fewer completion tokens) and scored 10/10.
+- Budget256 forced the reasoning transition on repo_config and repo_fix for both seeds; budget512 forced it on repo_fix for both seeds. All forced requests finished stop with non-empty correct answers. The reasoning category (including the THINK marker) was up to 7 text tokens over the requested cap before STOP took effect; answer reservation still held.
+- Low was the fastest arm overall on this small repo suite, even faster than the capped High arms; the caps remain useful safety limits when High is deliberately selected.
+- Long-context cache: long_read had 7671 fresh prompt tokens. The follow-up had only 22 fresh tokens and restored 7708 tokens (low) or 7734 tokens (high/budget) with fallback=false and wall 0.66-1.50 s. Short unrelated tasks mostly reported fallback=true (no snapshot before the matched prefix).
+- Earlier synthetic suite result (Budget128 failed one of six) remains valid as evidence that overly tight caps can hurt; Budget256/512 passed this repository suite but should still be validated on Harbor/real project work.
+
+### Updated recommendation
+
+- Harness .29.5 default: reasoning_effort=low; use high selectively for difficult tasks. Keep effort stable per session and replay historical reasoning for cache.
+- reasoning_budget 256 or 512 is now supported by this repository evidence as an opt-in cap when choosing High; do not use 128 as a default. Keep budget opt-in until broader project work is tested.
+- RC4 release configuration remains: RC4 Long 192k Q8, IQ_RC4_DIAG=1, M5N_CACHE_META=1, host exchange, lookup 3, snapshots 2, chunk 512, 125 W, 70/73 C guard; engine default effort high for compatibility, Harness selects low.
+
+Window note: benchmark completed 40/40 correct and wrote repo-bench-results.json. A line-ending mistake in the patched restore script caused the automatic restore step to fail; the script was converted to LF and RC3 was restored manually and verified (196608, native_vision, 125 W, NRestarts=0). Future restore waits for VRAM release before checking memory.
+
