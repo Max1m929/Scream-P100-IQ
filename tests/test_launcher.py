@@ -24,4 +24,6 @@ class Guards(unittest.TestCase):
                 self.assertIn('m5n-'+mode,argv[argv.index('--engine')+1])
                 self.assertNotIn('M5N_READ_POWER',env)
                 self.assertEqual(env['M5N_XCHG'],'host')
+                self.assertEqual(env['IQ_RC4_DIAG'],'1')
+                self.assertEqual(env['M5N_CACHE_META'],'1')
 if __name__=='__main__':unittest.main()

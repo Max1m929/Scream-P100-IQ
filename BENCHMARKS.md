@@ -1,5 +1,7 @@
 # Benchmark notes
 
+RC4 efficiency, real-repository and Harbor agent benchmarks and recommendations are in [RC4.md](RC4.md). RC3 measurements remain below.
+
 ## RC3
 
 Combined = Precision; KV192 = Long. The public launcher stops at 70 °C.

@@ -2,20 +2,30 @@
 
 ![Scream-P100-IQ — Mistral 5 Nano on two Tesla P100 16 GB cards. 95B parameters, 128K context, 32 GB system RAM.](assets/banner.png)
 
-[![Release: RC3](https://img.shields.io/badge/pre--release-RC3-2463a0)](https://github.com/Max1m929/Scream-P100-IQ/releases/tag/v0.1.0-rc.3)
+[![Release: RC4](https://img.shields.io/badge/pre--release-RC4-2463a0)](https://github.com/Max1m929/Scream-P100-IQ/releases/tag/v0.1.0-rc.4)
 [![CUDA 12.9](https://img.shields.io/badge/CUDA-12.9-49761c)](#build)
 [![Pascal sm_60](https://img.shields.io/badge/Pascal-sm__60-46586a)](#tested-hardware)
 [![License: MIT](https://img.shields.io/badge/license-MIT-6c47a8)](LICENSE)
 
 Run **Mistral 5 Nano 95B** locally on two 16 GB Tesla P100s. This independent adaptation of **[Scream-P100](https://github.com/Megla123/Scream-P100) by [Megla123](https://github.com/Megla123) and contributors** keeps all 14,336 routed experts in GPU memory. Tested on a Dell workstation with 32 GB of system RAM.
 
-**[Quick start](#quick-start) · [Download RC3](https://github.com/Max1m929/Scream-P100-IQ/releases/tag/v0.1.0-rc.3) · [Benchmarks](BENCHMARKS.md#rc3) · [Original engine](https://github.com/Megla123/Scream-P100)**
+**[Quick start](#quick-start) · [Download RC4](https://github.com/Max1m929/Scream-P100-IQ/releases/tag/v0.1.0-rc.4) · [RC4 notes](RC4.md) | [Benchmarks](BENCHMARKS.md) · [Original engine](https://github.com/Megla123/Scream-P100)**
 
 | Decode | Prefill | Fresh input | System RAM |
 |:---:|:---:|:---:|:---:|
 | **52.38 tok/s** | **327.78 tok/s** | **192,474 tokens** | **32 GB** |
 
 One RC3 Long development run at 125 W per card. The 196,608-token window includes prompt and output. Rates depend on workload and cache reuse.
+
+## What's new in RC4
+
+RC4 adds opt-in inference telemetry and optional reasoning budgeting to the RC3 Long engine:
+
+- Exact generated-token accounting as `usage.completion_tokens_details`: reasoning, answer, tool and control tokens, plus `timings.token_ms` and per-phase cache diagnostics. Counterexamples and limits are documented in [RC4.md](RC4.md).
+- Optional `reasoning_budget` (integer, smaller than `max_tokens`; not supported with images in this prototype): when reasoning tokens reach the cap, the server forces an end-of-thinking continuation and keeps the remaining budget for answer/tool tokens. Recommended default remains `reasoning_effort: "low"` in the client; 256/512 budgets are opt-in, and a small Harbor agent benchmark showed Budget 256 can cause incomplete tool loops.
+- `IQ_RC4_DIAG=0` returns the RC3 response shape and `M5N_CACHE_META=0` keeps the old `RESUME` line. With diagnostics off, RC4 raw logits and token IDs matched RC3 byte-for-byte on the GPU parity fixture.
+
+The launched engine still defaults to `M5N_EFFORT=high` for compatibility; the harness should send `reasoning_effort: "low"` explicitly for routine work. RC4 Long keeps the RC3 192k Q8 configuration; Fast and Precision are unchanged in scope.
 
 ## What's new in RC3
 
@@ -29,7 +39,7 @@ Precision and Long use coalesced expert reads, revised IQ unpacking, shared-memo
 
 On the same 64,406-token task, Long took 200.42 s versus 208.51 s for RC2, with fewer generated tokens. German editing took **9.43 s versus 7.34 s** in the short screen. These are single comparisons. [Measurements and limitations](BENCHMARKS.md#rc3).
 
-**Upgrading from RC2:** Rebuild from a clean checkout. The command `python run.py long "$MODEL"` now selects Q8 at 192K. Use `python run.py precision "$MODEL"` for FP16 at 128K. To roll back, rebuild [RC2](https://github.com/Max1m929/Scream-P100-IQ/releases/tag/v0.1.0-rc.2) separately and use its Long profile. Reuse the same weights and projector.
+**Upgrading from RC3:** Rebuild from a clean checkout. RC4 adds telemetry and optional `reasoning_budget`; the launcher still starts `long` at 192K Q8. For the previous release, rebuild [RC3](https://github.com/Max1m929/Scream-P100-IQ/releases/tag/v0.1.0-rc.3) separately. Reuse the same weights and projector.
 
 ## Why an IQ adaptation?
 
@@ -57,7 +67,7 @@ The smaller model uses more aggressive quantization. Matching results between IQ
 Run one profile at a time. The release contains source code; obtain the [weights](#weights) separately.
 
 ```bash
-git clone --branch v0.1.0-rc.3 https://github.com/Max1m929/Scream-P100-IQ.git
+git clone --branch v0.1.0-rc.4 https://github.com/Max1m929/Scream-P100-IQ.git
 cd Scream-P100-IQ
 ```
 
